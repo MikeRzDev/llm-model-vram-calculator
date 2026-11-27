@@ -1,6 +1,7 @@
 package quote
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -11,7 +12,7 @@ import (
 
 // Settings is the saved quote setup (~/.config/vramcalc/config.json on
 // Linux, ~/Library/Application Support/vramcalc/config.json on macOS).
-// API keys are never written: only the name of the env var that holds one.
+// It holds no API key and no reference to one.
 type Settings struct {
 	LLM      LLM    `json:"llm"`
 	Country  string `json:"country,omitempty"`
@@ -26,9 +27,11 @@ type Settings struct {
 	CustomRetailers []browse.Retailer `json:"custom_retailers,omitempty"`
 }
 
-// LivePrices is the saved live price lookup setup.
+// LivePrices is the saved browser setup. The browser is on unless it is
+// turned off: the model that writes the quote drives Camoufox to read real
+// prices.
 type LivePrices struct {
-	Enabled   bool     `json:"enabled,omitempty"`
+	Off       bool     `json:"off,omitempty"`
 	Retailers []string `json:"retailers,omitempty"` // names, domains or presets; empty = by buyer
 	Proxy     string   `json:"proxy,omitempty"`     // http://[user:pass@]host:port (the file is 0600)
 }
@@ -47,7 +50,7 @@ func (s Settings) RetailerSpec() []string {
 
 // LiveLookup builds the live lookup from the settings (nil when disabled).
 func (s Settings) LiveLookup() (*Live, error) {
-	if !s.LivePrices.Enabled {
+	if s.LivePrices.Off {
 		return nil, nil
 	}
 	b, err := browse.Find()
@@ -62,7 +65,14 @@ func (s Settings) LiveLookup() (*Live, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Live{Browser: b, Retailers: rs, Proxy: px}, nil
+	return &Live{Browser: b, Retailers: rs, Proxy: px,
+		Session: func(ctx context.Context) (Driver, func(), error) {
+			s, err := b.Open(ctx, browse.SessionConfig{Retailers: rs, Proxy: px, Timeout: 30})
+			if err != nil {
+				return nil, nil, err
+			}
+			return s, func() { s.Close() }, nil
+		}}, nil
 }
 
 // ConfigPath is where Settings are stored.

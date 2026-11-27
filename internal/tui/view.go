@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/lipgloss"
 
@@ -38,6 +39,9 @@ var (
 )
 
 func (m appModel) View() string {
+	if m.picking {
+		return m.viewCountryPicker()
+	}
 	switch m.screen {
 	case screenSetup:
 		return m.viewSetup()
@@ -145,12 +149,13 @@ func (m appModel) viewResults() string {
 	case m.showSpeed:
 		mKey = "m min specs · t fit"
 	}
-	help := styleDim.Render(" ↑↓ select · ←→ change · e edit · " + mKey + " · p quote · s model setup · b new URL · ? help · q quit")
+	back := ""
+	if m.showHelp || m.showMin || m.showSpeed {
+		back = "esc back · "
+	}
+	help := styleDim.Render(" " + back + "↑↓ select · ←→ change, hold to go faster · enter type a value · " + mKey + " · p quote · s model setup · b another model · ? help · q quit")
 	if m.editing {
 		help = styleDim.Render(" enter apply · esc cancel")
-	}
-	if m.askCountry {
-		help = m.countryPrompt()
 	}
 	parts := []string{head, top, fit}
 	if m.status != "" {
@@ -196,7 +201,7 @@ func (m appModel) viewControlList(ctls []control, width, labelW int) string {
 			}
 		}
 		line := cursor + label + val
-		if c.hint != "" && lipgloss.Width(line)+len(c.hint)+2 <= width {
+		if c.hint != "" && lipgloss.Width(line)+lipgloss.Width(c.hint)+2 <= width {
 			line += "  " + styleDim.Render(c.hint)
 		}
 		b.WriteString(line + "\n")
@@ -323,6 +328,19 @@ func bar(segs []seg, capacity int64, width int) string {
 	return b.String()
 }
 
+// labeled renders text in the column to the right of a label, wrapped
+// inside that column.
+func labeled(label string, labelW, width int, st lipgloss.Style, text string) string {
+	var b strings.Builder
+	for i, ln := range strings.Split(st.Width(max(10, width-labelW)).Render(text), "\n") {
+		if i > 0 {
+			label = ""
+		}
+		b.WriteString(fmt.Sprintf("%-*s", labelW, label) + ln + "\n")
+	}
+	return b.String()
+}
+
 func pct(used, capacity int64) string {
 	if capacity <= 0 {
 		return ""
@@ -389,7 +407,18 @@ func (m appModel) viewFit(width int) string {
 		line += entry
 		lineW += ew
 	}
-	b.WriteString(line + "\n\n")
+	b.WriteString(line + "\n")
+	speed, note, fits := report.YourSpeed(*r)
+	if !fits {
+		speed, note = "—", "does not fit on this hardware"
+	} else {
+		if strings.Contains(note, "assumes") {
+			note += " (set the bandwidth rows above)"
+		}
+		note += " · t for other machines"
+	}
+	b.WriteString(labeled("Expected speed", labelW, width, styleBold, speed))
+	b.WriteString(labeled("", labelW, width, styleDim, note) + "\n")
 
 	vs := lipgloss.NewStyle().Bold(true)
 	switch p.Verdict {
@@ -406,6 +435,9 @@ func (m appModel) viewFit(width int) string {
 	}
 	if r.MaxCtxGPU > 0 || r.MaxCtxAny > 0 {
 		b.WriteString(styleDim.Render(fmt.Sprintf("   max context: %s fully on GPU · %s with offload", ctxOr(r.MaxCtxGPU), ctxOr(r.MaxCtxAny))) + "\n")
+	}
+	if l := report.MaxParallelLine(*r); l != "" {
+		b.WriteString(styleDim.Render("   max parallel users: "+l) + "\n")
 	}
 	b.WriteString("\n" + styleCmd.Width(width).Render("$ "+r.Command))
 	return b.String()
@@ -444,8 +476,12 @@ func (m appModel) viewMinSpecs(width int) string {
 func (m appModel) viewSpeed(width int) string {
 	r := m.result
 	var b strings.Builder
-	b.WriteString(styleBold.Render("Speed estimate") + styleDim.Render(fmt.Sprintf("  %s · %s ctx · KV %s · tokens/s, one sequence",
-		r.Variant, report.Tokens(r.Settings.Context), r.Settings.KVType)) + "\n")
+	who := "one user"
+	if n := r.Settings.Parallel; n > 1 {
+		who = fmt.Sprintf("per user with all %d active at once", n)
+	}
+	b.WriteString(styleBold.Render("Speed estimate") + styleDim.Render(fmt.Sprintf("  %s · %s ctx · KV %s · tokens/s, %s",
+		r.Variant, report.Tokens(r.Settings.Context), r.Settings.KVType, who)) + "\n")
 	lines := report.SpeedLines(*r)
 	wTier, wMach, wPlace := 10, 10, 10
 	for _, l := range lines {
@@ -469,48 +505,113 @@ func (m appModel) viewSpeed(width int) string {
 	return strings.TrimSuffix(b.String(), "\n")
 }
 
-func (m appModel) countryPrompt() string {
-	live := "live prices off (model setup: s on the results)"
-	if m.cfg.Quote.LivePrices.Enabled {
-		live = "live prices on"
-		if m.browserErr != "" {
-			live = "live prices on · browser not installed"
+// clock formats a duration as m:ss.
+func clock(d time.Duration) string {
+	s := int(d.Seconds())
+	return fmt.Sprintf("%d:%02d", s/60, s%60)
+}
+
+// quoteProgress is the body of the quote screen while a quote runs: the
+// stage, how long it has taken, and the latest things it did (each search,
+// each page), so a quote that takes minutes never looks stuck.
+func (m appModel) quoteProgress(width, rows int) []string {
+	stage := m.quoteStage
+	if stage == "" {
+		stage = "Asking " + m.quoteWith + " for a quote in " + m.cfg.Quote.Country + "…"
+	}
+	meta := clock(time.Since(m.quoteStart)) + " elapsed · gives up after " + clock(m.quoteTimeout())
+	for _, k := range []struct{ kind, one, many string }{
+		{"search", "search", "searches"}, {"page", "page read", "pages read"}, {"price", "price found", "prices found"}} {
+		if n := m.quoteCount[k.kind]; n == 1 {
+			meta += " · 1 " + k.one
+		} else if n > 1 {
+			meta += fmt.Sprintf(" · %d %s", n, k.many)
 		}
 	}
-	return styleSel.Render(" Quote for country ") + m.edit.View() + styleDim.Render("  enter ask your model · "+live+" · esc cancel")
+	body := []string{m.spin.View() + " " + shorten(stage, max(10, width-2)), styleDim.Render("  " + meta), ""}
+	log := m.quoteLog
+	if keep := max(3, rows-len(body)-2); len(log) > keep {
+		log = log[len(log)-keep:]
+	}
+	for _, a := range log {
+		verb := a.Verb()
+		if verb == "" {
+			verb = "·"
+		}
+		body = append(body, "  "+styleAccent.Render(fmt.Sprintf("%-10s", verb))+shorten(a.Text, max(10, width-14)))
+	}
+	switch {
+	case m.quoteStatus != "":
+		body = append(body, styleDim.Render("  "+shorten(m.quoteStatus, max(10, width-4))+"…"))
+	case len(log) == 0:
+		body = append(body, styleDim.Render("  waiting for the first step: agents search the web and can take a few minutes; a local model depends on your hardware"))
+	}
+	return body
 }
 
 // viewQuote is the full-screen machine quote.
-func (m appModel) viewQuote() string {
+// quoteBody is the text of the quote screen, wrapped to the box, and how
+// many of its lines fit. When there are more, two of the lines that fit
+// are kept for the "more above / more below" markers.
+func (m appModel) quoteBody() (body []string, rows int) {
 	w := max(m.width, 60)
 	inner := w - 8
-	var body []string
 	switch {
 	case m.offerInstall || m.browserInstalling && m.pendingQuote:
 		body = m.offerLines(inner)
 	case m.pendingQuote && m.browserBusy:
 		body = []string{m.spin.View() + " Checking the live-price browser…"}
 	case m.quoting:
-		stage := m.quoteStage
-		if stage == "" {
-			stage = "Asking " + m.quoteWith + " for a quote in " + m.cfg.Quote.Country + "…"
-		}
-		body = []string{
-			m.spin.View() + " " + stage,
-			"",
-			styleDim.Render("Headless agents search the web for current prices and can take a few minutes; local models depend on your hardware."),
-		}
+		body = m.quoteProgress(inner, max(5, m.height-6))
 	case m.quoteErr != "":
 		body = []string{styleErr.Render("✗ quote failed"), ""}
 		body = append(body, strings.Split(lipgloss.NewStyle().Width(inner).Render(m.quoteErr), "\n")...)
 	case m.quoteRes != nil:
 		body = strings.Split(lipgloss.NewStyle().Width(inner).Render(strings.TrimRight(m.quoteRes.String(), "\n")), "\n")
 	}
-	// Scroll: header (3 lines), box border (2), help (1).
-	avail := max(5, m.height-6)
-	maxScroll := max(0, len(body)-avail)
+	// Header (1 line), box border (2), title (1), help (1).
+	rows = max(5, m.height-6)
+	if len(body) > rows {
+		rows -= 2
+	}
+	return body, rows
+}
+
+// quotePage is how far a page key scrolls the quote.
+func (m appModel) quotePage() int {
+	_, rows := m.quoteBody()
+	return max(1, rows-2)
+}
+
+// scrollQuote moves the quote by delta lines, never past either end.
+func (m *appModel) scrollQuote(delta int) {
+	body, rows := m.quoteBody()
+	m.quoteScroll = max(0, min(m.quoteScroll+delta, len(body)-rows))
+}
+
+func (m appModel) viewQuote() string {
+	w := max(m.width, 60)
+	body, rows := m.quoteBody()
+	maxScroll := max(0, len(body)-rows)
 	scroll := min(m.quoteScroll, maxScroll)
-	visible := body[scroll:min(len(body), scroll+avail)]
+	visible := body[scroll:min(len(body), scroll+rows)]
+	if maxScroll > 0 {
+		// Say plainly that there is more, and which way.
+		above, below := styleDim.Render("  · top of the quote ·"), styleDim.Render("  · end of the quote ·")
+		lines := func(n int) string {
+			if n == 1 {
+				return "1 more line"
+			}
+			return fmt.Sprintf("%d more lines", n)
+		}
+		if scroll > 0 {
+			above = styleSel.Render("  ▲ "+lines(scroll)+" above") + styleDim.Render("  ↑ / pgup / g")
+		}
+		if scroll < maxScroll {
+			below = styleSel.Render("  ▼ "+lines(maxScroll-scroll)+" below") + styleDim.Render("  ↓ / space / pgdn / G")
+		}
+		visible = append(append([]string{above}, visible...), below)
+	}
 	title := styleBold.Render("Machine quote") + styleDim.Render("  "+m.quoteFor)
 	box := styleBox.Width(w - 4).Render(title + "\n" + strings.Join(visible, "\n"))
 
@@ -530,13 +631,10 @@ func (m appModel) viewQuote() string {
 		help += " · r re-run · n other country"
 	}
 	if maxScroll > 0 {
-		help = fmt.Sprintf(" ↑↓ scroll (%d/%d) ·", scroll, maxScroll) + help
+		help = " ↑↓ scroll · space/pgup page · g/G top/end ·" + help
 	}
 	help += " · q quit"
 	footer := styleDim.Render(help)
-	if m.askCountry {
-		footer = m.countryPrompt()
-	}
 	return lipgloss.JoinVertical(lipgloss.Left, m.header(), box, footer)
 }
 
@@ -551,13 +649,15 @@ func (m appModel) viewHelp() string {
 	lines := []string{
 		styleBold.Render("Keys"),
 		"↑/↓ k/j tab     move between settings",
-		"←/→ h/l + / -   change the selected value",
-		"e / enter       type a value (context like 32k or 1m, sizes in GiB)",
+		"←/→ h/l + / -   change the selected value; numbers move in 10s, then 50s and 100s while held",
+		"enter / e       type a value (context like 32k or 1m, sizes in GiB)",
 		"m               toggle minimum hardware / fit on your hardware",
 		"t               tokens/s estimate: slowest to very fast reference machines, plus yours",
 		"p               price a complete machine in your country with your own model",
 		"s               model setup: the endpoint or CLI (claude, codex, grok) used for quotes",
-		"b / esc         enter another model URL",
+		"b               open another model (the URL page)",
+		"esc             one step back: closes this help, a panel (min specs, tok/s), the quote or setup;",
+		"                it never leaves for the URL page",
 		"q / ctrl+c      quit",
 		"",
 		styleBold.Render("How it is computed"),

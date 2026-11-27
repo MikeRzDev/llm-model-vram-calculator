@@ -81,3 +81,27 @@ func TestNetUnslothGGUF(t *testing.T) {
 		t.Errorf("arch from GGUF = %+v", a)
 	}
 }
+
+// The YaRN recipe comes from the model card, or from the base model's card
+// when a quantizer's own card leaves it out.
+func TestNetYaRNFromCards(t *testing.T) {
+	netOnly(t)
+	for url, want := range map[string]int{
+		"https://huggingface.co/Qwen/Qwen3-8B-GGUF":              131072, // its own card: llama.cpp flags
+		"https://huggingface.co/bartowski/Qwen_Qwen3-8B-GGUF":    131072, // no recipe of its own: base_model Qwen/Qwen3-8B
+		"https://huggingface.co/bartowski/Qwen_QwQ-32B-GGUF":     0,      // recipe from Qwen/QwQ-32B, but the file already says 131072
+		"https://huggingface.co/unsloth/Qwen3-30B-A3B-128K-GGUF": 0,      // the file is already extended
+	} {
+		r := open(t, url)
+		v := r.PreferredVariant()
+		if v == nil {
+			v = r.DefaultVariant()
+		}
+		if err := r.Load(context.Background(), v, nil); err != nil {
+			t.Fatal(err)
+		}
+		if got := YaRNContext(r.ArchFor(v)); got != want {
+			t.Errorf("%s: YaRN context %d, want %d (recipe %+v, trained %d)", url, got, want, r.YaRN, r.ArchFor(v).MaxContext)
+		}
+	}
+}

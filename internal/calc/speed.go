@@ -66,14 +66,18 @@ const (
 	moePromptGPU = 3.2 // routed experts run this much below dense speed in batches on a discrete GPU
 )
 
-// SpeedRow is the estimate for one machine.
+// SpeedRow is the estimate for one machine. With several parallel users
+// every figure is what EACH user gets while all of them are active at once,
+// each with its own full context: the level the machine can promise to all
+// of them together. The machine's total is Users times that.
 type SpeedRow struct {
 	Tier      string  `json:"tier"`
 	Machine   string  `json:"machine"`
 	Placement string  `json:"placement"`
-	GenEmpty  float64 `json:"gen_tps_empty_ctx"` // tokens/s at the start of a conversation
-	GenFull   float64 `json:"gen_tps_full_ctx"`  // tokens/s with the context full
-	Prompt    float64 `json:"prompt_tps"`        // prompt processing tokens/s
+	Users     int     `json:"users"`             // parallel users the figures are for
+	GenEmpty  float64 `json:"gen_tps_empty_ctx"` // tokens/s per user at the start of a conversation
+	GenFull   float64 `json:"gen_tps_full_ctx"`  // tokens/s per user with every context full
+	Prompt    float64 `json:"prompt_tps"`        // prompt processing tokens/s per user
 	Fits      bool    `json:"fits"`
 	Assumed   string  `json:"assumed,omitempty"` // bandwidth assumptions for "yours"
 }
@@ -87,14 +91,19 @@ type speedInputs struct {
 	kvEmpty estimate.KV
 	compute int64
 	frac    float64 // share of routed experts active per token
+	// fracLoad is the share of routed experts read in one decoding step when
+	// every parallel user generates a token: each token routes to its own
+	// experts, and an expert picked by several is read once.
+	fracLoad float64
 }
 
 func newSpeedInputs(in Input, s Settings, w *model.Weights, kv estimate.KV, compute int64) speedInputs {
 	// kvEmpty stays zero: at the start of a conversation there is no cache
 	// to read (sizing one token would count a whole padded block of cells).
-	si := speedInputs{in: in, s: s, w: w, kvFull: kv, compute: compute, frac: 1}
+	si := speedInputs{in: in, s: s, w: w, kvFull: kv, compute: compute, frac: 1, fracLoad: 1}
 	if a := in.Arch; a != nil && a.Experts > 0 && a.ExpertsUsed > 0 {
 		si.frac = float64(a.ExpertsUsed) / float64(a.Experts)
+		si.fracLoad = 1 - math.Pow(1-min(si.frac, 1), float64(max(s.Parallel, 1)))
 	}
 	return si
 }
@@ -176,17 +185,23 @@ func (si speedInputs) fill(row *SpeedRow, p planner.Plan, mc Machine, n int) {
 	if output == 0 {
 		output = g[model.GroupEmbed].Bytes // tied embeddings double as the output head
 	}
-	nonLayer := float64(g[model.GroupDense].Bytes-sumD) + float64(output) + float64(g[model.GroupExperts].Bytes-sumE)*si.frac
+	// One decoding step produces a token for every parallel user. It reads
+	// the dense weights once (the batch shares them), the experts any of the
+	// tokens routes to, and the cache of every user: kv covers all of them.
+	// So the figures below are per user with all users active, which for one
+	// user is the plain single-sequence speed.
+	par := float64(max(si.s.Parallel, 1))
+	row.Users = int(par)
+	nonLayer := float64(g[model.GroupDense].Bytes-sumD) + float64(output) + float64(g[model.GroupExperts].Bytes-sumE)*si.fracLoad
 	extras := float64(si.in.extraBytes(si.s.Draft)) // a draft model runs every token too (roughly)
 
-	par := float64(max(si.s.Parallel, 1))
 	kvAt := func(kv estimate.KV, i int) float64 {
 		if i < len(kv.PerLayer) {
-			return kvByteCost * float64(kv.PerLayer[i]) / par
+			return kvByteCost * float64(kv.PerLayer[i])
 		}
 		return 0
 	}
-	// Bytes read per token, split by where they live. Empty and full context.
+	// Bytes read per step, split by where they live. Empty and full context.
 	var gpuE, cpuE, gpuF, cpuF float64
 	var cpuResident float64 // weights in RAM copied over PCIe per ubatch
 	var moeGPU, moeCPU int  // layers whose routed experts run on the GPU / on the CPU
@@ -206,12 +221,12 @@ func (si speedInputs) fill(row *SpeedRow, p planner.Plan, mc Machine, n int) {
 		switch {
 		case exp == 0:
 		case expOnGPU:
-			gpuE += exp * si.frac
-			gpuF += exp * si.frac
+			gpuE += exp * si.fracLoad
+			gpuF += exp * si.fracLoad
 			moeGPU++
 		default:
-			cpuE += exp * si.frac
-			cpuF += exp * si.frac
+			cpuE += exp * si.fracLoad
+			cpuF += exp * si.fracLoad
 			cpuResident += exp
 			moeCPU++
 		}
@@ -227,9 +242,9 @@ func (si speedInputs) fill(row *SpeedRow, p planner.Plan, mc Machine, n int) {
 		case p.Verdict == planner.FitsGPU:
 			share = 1
 		}
-		kvE := kvByteCost * float64(si.kvEmpty.TotalBytes) / par
-		kvF := kvByteCost * float64(si.kvFull.TotalBytes) / par
-		body := float64(g[model.GroupDense].Bytes) + float64(g[model.GroupExperts].Bytes)*si.frac
+		kvE := kvByteCost * float64(si.kvEmpty.TotalBytes)
+		kvF := kvByteCost * float64(si.kvFull.TotalBytes)
+		body := float64(g[model.GroupDense].Bytes) + float64(g[model.GroupExperts].Bytes)*si.fracLoad
 		gpuE, gpuF = share*(body+kvE), share*(body+kvF)
 		cpuE, cpuF = (1-share)*(body+kvE), (1-share)*(body+kvF)
 		cpuResident = (1 - share) * float64(g[model.GroupDense].Bytes+g[model.GroupExperts].Bytes)
@@ -269,18 +284,6 @@ func (si speedInputs) fill(row *SpeedRow, p planner.Plan, mc Machine, n int) {
 			overhead += 0.001
 		}
 	}
-	tps := func(gpuB, cpuB float64) float64 {
-		t := overhead
-		if cpuB > 0 && ramBW > 0 {
-			t += cpuB / (ramBW * 1e9)
-		}
-		if gpuB > 0 && gpuBW > 0 {
-			t += gpuB / (gpuBW * 1e9)
-		}
-		return finite(1 / t)
-	}
-	row.GenEmpty, row.GenFull = tps(gpuE, cpuE), tps(gpuF, cpuF)
-
 	// Prompt processing: FLOPs through the blocks. The output head runs only
 	// for the last token; layers that reuse earlier KV (Gemma 3n / 4) are
 	// skipped for all but that token; a vision tower runs once per image.
@@ -295,6 +298,29 @@ func (si speedInputs) fill(row *SpeedRow, p planner.Plan, mc Machine, n int) {
 		// no parameter counts (header-less checkpoint): assume 16-bit weights
 		dense = float64(g[model.GroupDense].Bytes+g[model.GroupExperts].Bytes) / 2
 	}
+	// The arithmetic for every user's token beyond the first: reading the
+	// weights is shared by the batch, multiplying by them is not. (One
+	// user's own share is already in the fitted constants.)
+	flops := mc.CPUTFLOPS * effCPUFlops * 1e12
+	if hasGPU {
+		flops = mc.GPUTFLOPS * effGPUFlops * 1e12
+	}
+	others := 0.0
+	if flops > 0 {
+		others = (par - 1) * 2 * (dense + experts) / flops
+	}
+	tps := func(gpuB, cpuB float64) float64 {
+		t := overhead + others
+		if cpuB > 0 && ramBW > 0 {
+			t += cpuB / (ramBW * 1e9)
+		}
+		if gpuB > 0 && gpuBW > 0 {
+			t += gpuB / (gpuBW * 1e9)
+		}
+		return finite(1 / t)
+	}
+	row.GenEmpty, row.GenFull = tps(gpuE, cpuE), tps(gpuF, cpuF)
+
 	ub := float64(si.s.UBatch)
 	if ub <= 0 {
 		ub = 512
@@ -316,6 +342,7 @@ func (si speedInputs) fill(row *SpeedRow, p planner.Plan, mc Machine, n int) {
 		}
 		row.Prompt = finite(ub / t)
 	}
+	row.Prompt /= par // a batch is shared by the users whose prompts are being read
 	row.Placement = placement(p, hasGPU, n)
 }
 
@@ -470,7 +497,10 @@ func YourMachine(h hw.Hardware, gpuBW, ramBW float64) (Machine, string) {
 			assumed = append(assumed, "500 GB/s GPU")
 		}
 		if mc.Name == "" {
-			mc.Name = fmt.Sprintf("%.0f GiB GPU", float64(h.VRAM)/hw.GB)
+			mc.Name = fmt.Sprintf("%.0f GiB GPU", mc.PerGPU)
+			if h.GPUs > 1 {
+				mc.Name = fmt.Sprintf("%d× %s", h.GPUs, mc.Name)
+			}
 		}
 		mc.RAMBW = 89.6
 		assumed = append(assumed, "2-ch DDR5 RAM (90 GB/s)")

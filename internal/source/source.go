@@ -69,10 +69,13 @@ func (v *Variant) Loaded() bool { v.mu.Lock(); defer v.mu.Unlock(); return v.loa
 
 // Repo is an opened model repo.
 type Repo struct {
-	Ref      hf.Ref
-	Info     *hf.ModelInfo
-	Files    []hf.File
-	Arch     *model.Arch // from config.json, when present
+	Ref   hf.Ref
+	Info  *hf.ModelInfo
+	Files []hf.File
+	Arch  *model.Arch // from config.json, when present
+	// YaRN is the context extension the model card documents (its own
+	// card, else its base model's), nil when neither gives one.
+	YaRN     *model.YaRN
 	Variants []*Variant
 	Extras   []Extra
 	client   *hf.Client
@@ -124,8 +127,37 @@ func Open(ctx context.Context, c *hf.Client, ref hf.Ref, prog Progress) (*Repo, 
 	if len(r.Variants) == 0 {
 		return nil, fmt.Errorf("%s has no .gguf, .safetensors or .bin weight files", ref.Repo)
 	}
+	r.YaRN = readYaRN(ctx, c, ref, info, files)
+	if r.Arch != nil {
+		r.Arch.YaRN = r.YaRN
+	}
 	prog("Done", 3, 3)
 	return r, nil
+}
+
+// cardMax bounds a model card read.
+const cardMax = 1 << 20
+
+// readYaRN reads the YaRN recipe from the repo's model card, or, when that
+// card gives none, from the card of the one base model it names: quantized
+// copies often keep only a short card of their own.
+func readYaRN(ctx context.Context, c *hf.Client, ref hf.Ref, info *hf.ModelInfo, files []hf.File) *model.YaRN {
+	for _, f := range files {
+		if f.Path == "README.md" {
+			if b, err := c.GetFile(ctx, ref.Repo, ref.Revision, f.Path, cardMax); err == nil {
+				if y := model.YaRNFromCard(b); y != nil {
+					return y
+				}
+			}
+			break
+		}
+	}
+	if base := info.BaseModel(); base != "" && base != ref.Repo {
+		if b, err := c.GetFile(ctx, base, "main", "README.md", cardMax); err == nil {
+			return model.YaRNFromCard(b)
+		}
+	}
+	return nil
 }
 
 // draftPrefixRe matches files that are a draft / MTP head by themselves:
@@ -575,6 +607,9 @@ func (r *Repo) ArchFor(v *Variant) *model.Arch {
 	if v != nil && v.Arch != nil {
 		if r.Arch != nil && v.Arch.MaxContext == 0 {
 			v.Arch.MaxContext = r.Arch.MaxContext
+		}
+		if v.Arch.YaRN == nil {
+			v.Arch.YaRN = r.YaRN
 		}
 		return v.Arch
 	}

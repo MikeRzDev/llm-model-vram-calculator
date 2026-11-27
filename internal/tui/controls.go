@@ -27,11 +27,6 @@ type control struct {
 	secret    bool           // mask the edit box
 }
 
-var (
-	vramSteps = []float64{0, 4, 6, 8, 10, 11, 12, 16, 20, 24, 32, 40, 48, 64, 72, 80, 96, 128, 141, 160, 180, 192, 256, 288, 320, 384, 512, 640, 768, 1024, 1152, 1536, 2048}
-	ramSteps  = []float64{8, 16, 24, 32, 36, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096}
-)
-
 // stepIn moves cur to the next/previous value in steps.
 func stepIn(steps []float64, cur float64, dir int) float64 {
 	if dir > 0 {
@@ -52,13 +47,17 @@ func stepIn(steps []float64, cur float64, dir int) float64 {
 
 func cycle(i, n, dir int) int { return ((i+dir)%n + n) % n }
 
-func ctxSteps(limit int) []float64 {
+// ctxSteps are the context stops: powers of two up to limit, with the
+// trained length as a stop of its own when YaRN reaches past it.
+func ctxSteps(limit, trained int) []float64 {
 	var out []float64
 	for c := 512; c < limit; c *= 2 {
+		if trained < limit && c > trained && (len(out) == 0 || out[len(out)-1] < float64(trained)) {
+			out = append(out, float64(trained))
+		}
 		out = append(out, float64(c))
 	}
-	out = append(out, float64(limit))
-	return out
+	return append(out, float64(limit))
 }
 
 func parseGiB(s string) (float64, error) {
@@ -145,10 +144,14 @@ func (m *appModel) controls() []control {
 	}
 
 	// Context.
-	limit := calc.MaxContextLimit(arch)
-	cs = append(cs, control{label: "Context", value: report.Tokens(s.Context) + " tokens", hint: "max " + report.Tokens(limit),
+	limit, trained := calc.ContextCeiling(arch), calc.MaxContextLimit(arch)
+	hint := "max " + report.Tokens(limit)
+	if limit > trained {
+		hint = "max " + report.Tokens(trained) + ", " + report.Tokens(limit) + " with YaRN"
+	}
+	cs = append(cs, control{label: "Context", value: report.Tokens(s.Context) + " tokens", hint: hint,
 		step: func(dir int) tea.Cmd {
-			s.Context = int(stepIn(ctxSteps(limit), float64(s.Context), dir))
+			s.Context = int(stepIn(ctxSteps(limit, trained), float64(s.Context), dir))
 			return nil
 		},
 		set: func(x string) error {
@@ -184,16 +187,20 @@ func (m *appModel) controls() []control {
 			return err
 		}, editValue: s.KVType.Name})
 
-	// Parallel sequences.
-	cs = append(cs, control{label: "Parallel seqs", value: strconv.Itoa(s.Parallel),
+	// Parallel sequences: users served at once, each with its own context.
+	parHint := "at once (-np)"
+	if r := m.result; r != nil && r.MaxParAny > 0 {
+		parHint = fmt.Sprintf("up to %d fit", r.MaxParAny)
+	}
+	cs = append(cs, control{label: "Parallel users", value: strconv.Itoa(s.Parallel), hint: parHint,
 		step: func(dir int) tea.Cmd {
-			s.Parallel = max(1, s.Parallel+dir)
+			s.Parallel = int(m.nudge(float64(s.Parallel), 1, calc.MaxParallel, dir))
 			return nil
 		},
 		set: func(x string) error {
 			n, err := strconv.Atoi(strings.TrimSpace(x))
 			if err != nil || n < 1 {
-				return fmt.Errorf("invalid parallel count %q", x)
+				return fmt.Errorf("invalid number of parallel users %q", x)
 			}
 			s.Parallel = n
 			return nil
@@ -228,19 +235,28 @@ func (m *appModel) controls() []control {
 			return nil
 		}})
 
-	// VRAM / GPU limit.
+	// VRAM is set per GPU, the way cards are sold; the GPU count multiplies
+	// it. (Apple Silicon has one pool: the GPU's working-set limit.)
+	nGPU := max(s.HW.GPUs, 1)
+	perGPU := s.HW.PerGPU()
 	if s.HW.VRAM > 0 || !s.HW.Unified {
-		label := "GPU VRAM (total)"
+		label := "VRAM per GPU"
 		hint := ""
-		if s.HW.Unified {
+		switch {
+		case s.HW.Unified:
 			label = "GPU memory limit"
 			hint = "Metal working set"
+		case nGPU > 1:
+			hint = fmt.Sprintf("× %d = %s", nGPU, fmtGiB(s.HW.VRAM))
 		}
-		cs = append(cs, control{label: label, value: fmtGiB(s.HW.VRAM), hint: hint,
+		setPer := func(g float64) {
+			s.HW.VRAM = int64(g*hw.GB) * int64(nGPU)
+			m.vramAuto = false
+			m.fixGPUs() // a card of another size is another card
+		}
+		cs = append(cs, control{label: label, value: fmtGiB(perGPU), hint: hint,
 			step: func(dir int) tea.Cmd {
-				s.HW.VRAM = int64(stepIn(vramSteps, gib(s.HW.VRAM), dir) * hw.GB)
-				m.vramAuto = false
-				m.fixGPUs()
+				setPer(m.nudge(gib(perGPU), 0, 8192, dir))
 				return nil
 			},
 			set: func(x string) error {
@@ -248,16 +264,14 @@ func (m *appModel) controls() []control {
 				if err != nil {
 					return err
 				}
-				s.HW.VRAM = int64(g * hw.GB)
-				m.vramAuto = false
-				m.fixGPUs()
+				setPer(g)
 				return nil
-			}, editValue: strconv.FormatFloat(gib(s.HW.VRAM), 'f', -1, 64)})
+			}, editValue: strconv.FormatFloat(gib(perGPU), 'f', -1, 64)})
 	}
 	if !s.HW.Unified && s.HW.VRAM > 0 {
-		cs = append(cs, control{label: "GPUs", value: strconv.Itoa(max(s.HW.GPUs, 1)), hint: "overhead per GPU",
+		cs = append(cs, control{label: "GPUs", value: strconv.Itoa(nGPU), hint: fmtGiB(s.HW.VRAM) + " in total",
 			step: func(dir int) tea.Cmd {
-				s.HW.GPUs = max(1, s.HW.GPUs+dir)
+				s.HW.SetGPUs(max(1, nGPU+dir), perGPU)
 				return nil
 			},
 			set: func(x string) error {
@@ -265,9 +279,9 @@ func (m *appModel) controls() []control {
 				if err != nil || n < 1 {
 					return fmt.Errorf("invalid GPU count %q", x)
 				}
-				s.HW.GPUs = n
+				s.HW.SetGPUs(n, perGPU)
 				return nil
-			}, editValue: strconv.Itoa(max(s.HW.GPUs, 1))})
+			}, editValue: strconv.Itoa(nGPU)})
 	}
 
 	// RAM.
@@ -277,7 +291,7 @@ func (m *appModel) controls() []control {
 	}
 	cs = append(cs, control{label: ramLabel, value: fmtGiB(s.HW.RAM),
 		step: func(dir int) tea.Cmd {
-			s.HW.RAM = int64(stepIn(ramSteps, gib(s.HW.RAM), dir) * hw.GB)
+			s.HW.RAM = int64(m.nudge(gib(s.HW.RAM), 1, 16384, dir) * hw.GB)
 			m.syncUnified()
 			return nil
 		},
@@ -307,15 +321,28 @@ func (m *appModel) controls() []control {
 				return nil
 			}})
 	}
-	// Bandwidth for the speed estimate (only while the speed panel shows).
-	if m.showSpeed {
-		mc, _ := calc.YourMachine(s.HW, s.GPUBW, s.RAMBW)
-		bw := func(label string, dst *float64, auto float64) {
-			val := fmt.Sprintf("auto (%.0f GB/s)", auto)
-			if *dst > 0 {
-				val = fmt.Sprintf("%.0f GB/s", *dst)
+	// Memory bandwidth, which decides the generation speed. A GPU or Apple
+	// chip the tool knows brings its own figure; otherwise the row shows the
+	// assumption it runs on, to be replaced with the real one.
+	{
+		mc, assumed := calc.YourMachine(s.HW, 0, 0)
+		bw := func(label string, dst *float64, auto float64, guess bool) {
+			val, hint := fmt.Sprintf("%.0f GB/s", auto), "from chip"
+			if guess {
+				hint = "assumed"
 			}
-			cs = append(cs, control{label: label, value: val, hint: "e to set, 0 = auto",
+			if *dst > 0 {
+				val, hint = fmt.Sprintf("%.0f GB/s", *dst), "yours"
+			}
+			cs = append(cs, control{label: label, value: val, hint: hint,
+				step: func(dir int) tea.Cmd {
+					cur := *dst
+					if cur == 0 {
+						cur = auto // start from the looked-up figure
+					}
+					*dst = m.nudge(cur, 0, 10000, dir)
+					return nil
+				},
 				set: func(x string) error {
 					f, err := strconv.ParseFloat(strings.TrimSpace(strings.TrimSuffix(strings.ToLower(x), "gb/s")), 64)
 					if err != nil || f < 0 {
@@ -325,14 +352,15 @@ func (m *appModel) controls() []control {
 					return nil
 				}, editValue: strconv.FormatFloat(*dst, 'f', -1, 64)})
 		}
+		ramGuess := strings.Contains(assumed, "DDR5")
 		switch {
 		case s.HW.Unified:
-			bw("Memory bandwidth", &s.GPUBW, mc.RAMBW)
+			bw("Memory bandwidth", &s.GPUBW, mc.RAMBW, strings.Contains(assumed, "unified memory"))
 		case s.HW.VRAM > 0:
-			bw("GPU bandwidth", &s.GPUBW, mc.GPUBW)
-			bw("RAM bandwidth", &s.RAMBW, mc.RAMBW)
+			bw("GPU bandwidth", &s.GPUBW, mc.GPUBW, strings.Contains(assumed, "GB/s GPU"))
+			bw("RAM bandwidth", &s.RAMBW, mc.RAMBW, ramGuess)
 		default:
-			bw("RAM bandwidth", &s.RAMBW, mc.RAMBW)
+			bw("RAM bandwidth", &s.RAMBW, mc.RAMBW, ramGuess)
 		}
 	}
 
@@ -363,8 +391,9 @@ func (m *appModel) syncUnified() {
 }
 
 func shorten(s string, n int) string {
-	if len(s) <= n {
+	r := []rune(s)
+	if len(r) <= n {
 		return s
 	}
-	return s[:n-1] + "…"
+	return string(r[:n-1]) + "…"
 }

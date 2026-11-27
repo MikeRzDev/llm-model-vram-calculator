@@ -17,12 +17,35 @@ const GB = 1 << 30
 
 // Hardware describes the memory available for inference.
 type Hardware struct {
-	VRAM    int64  `json:"vram_bytes"` // total usable GPU memory across all GPUs
+	VRAM    int64  `json:"vram_bytes"` // total usable GPU memory across all GPUs (PerGPU × GPUs)
 	GPUs    int    `json:"gpus"`
 	GPUName string `json:"gpu_name,omitempty"`
 	RAM     int64  `json:"ram_bytes"`
 	Unified bool   `json:"unified_memory"` // Apple Silicon: GPU uses system RAM
 	Source  string `json:"source"`
+}
+
+// PerGPU is the memory of one GPU. People size a machine by its cards
+// ("4× 80 GB"), so this is what settings and flags take; VRAM is the total.
+func (h Hardware) PerGPU() int64 { return h.VRAM / int64(max(h.GPUs, 1)) }
+
+// SetGPUs describes n GPUs with perGPU bytes each. Zero of either is no GPU.
+// The card's name is kept, with its count.
+func (h *Hardware) SetGPUs(n int, perGPU int64) {
+	name := h.GPUName
+	if i := strings.Index(name, "× "); i > 0 {
+		if _, err := strconv.Atoi(name[:i]); err == nil {
+			name = name[i+len("× "):]
+		}
+	}
+	if n <= 0 || perGPU <= 0 {
+		h.GPUs, h.VRAM, h.GPUName = 0, 0, ""
+		return
+	}
+	h.GPUs, h.VRAM, h.GPUName = n, perGPU*int64(n), name
+	if n > 1 && name != "" {
+		h.GPUName = strconv.Itoa(n) + "× " + name
+	}
 }
 
 func run(name string, args ...string) (string, error) {

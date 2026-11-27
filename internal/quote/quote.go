@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -26,7 +28,17 @@ type Request struct {
 	Today     time.Time
 	Buyer     string             // "consumer" (default) or "enterprise"
 	Live      *Live              // look up live prices on retailer sites (nil = model estimates)
-	Progress  func(stage string) // optional status updates
+	Progress  func(stage string) // optional: the stage the quote is in
+	// Activity, optional, receives what is happening within a stage: each
+	// web search, each page read, each price found.
+	Activity func(Activity)
+
+	drives bool // set by Run: the model drives the browser itself
+}
+
+// browserUser is a Backend whose model can drive the browser itself.
+type browserUser interface {
+	CompleteWithBrowser(ctx context.Context, system, prompt string, lv *Live) (reply string, pages []browse.Page, err error)
 }
 
 // Num is a number that also accepts numeric strings ("1,299.00", "$45").
@@ -70,6 +82,73 @@ type Part struct {
 	Query     string `json:"query,omitempty"` // search query for the live lookup
 	URL       string `json:"url,omitempty"`   // product page the live price came from
 	Live      bool   `json:"live,omitempty"`  // price read from a retailer page
+	// Included marks a part with no price of its own: it comes inside
+	// another line (the chip, SSD or power supply of a Mac), or the build
+	// has none (no GPU in a CPU-only build). It is listed so the build shows
+	// everything it is made of.
+	Included bool `json:"included,omitempty"`
+}
+
+// partKinds are the parts every build names, in the order they are shown,
+// with the words a category is recognized by.
+var partKinds = []struct {
+	key, label string
+	words      []string
+}{
+	{"machine", "Machine", []string{"machine", "mac", "prebuilt", "system", "workstation", "server"}},
+	{"gpu", "GPU", []string{"gpu", "gpus", "graphics", "video", "accelerator"}},
+	{"cpu", "CPU", []string{"cpu", "processor"}},
+	{"motherboard", "Motherboard", []string{"motherboard", "mainboard", "board"}},
+	{"ram", "RAM", []string{"ram", "memory"}},
+	{"storage", "Storage", []string{"storage", "ssd", "nvme", "hdd", "disk", "drive"}},
+	{"psu", "PSU", []string{"psu", "power"}},
+	{"case", "Case", []string{"case", "chassis", "enclosure", "frame", "rack"}},
+	{"cooling", "Cooling", []string{"cooler", "coolers", "cooling", "heatsink", "fan", "fans", "aio"}},
+}
+
+var wordRe = regexp.MustCompile(`[a-z0-9]+`)
+
+// PartKind says which of the parts a build must name a category is: gpu,
+// cpu, motherboard, ram, storage, psu, case, cooling, or machine for a
+// prebuilt one; "" for anything else (cables, tax, shipping).
+func PartKind(category string) string {
+	words := wordRe.FindAllString(strings.ToLower(category), -1)
+	has := func(list ...string) bool {
+		for _, w := range words {
+			if slices.Contains(list, w) {
+				return true
+			}
+		}
+		return false
+	}
+	switch {
+	case has("riser", "risers", "cable", "cables", "bracket", "tax", "shipping", "adapter"):
+		return "" // an accessory of a part is not the part
+	case has(partKinds[8].words...):
+		return "cooling" // before cpu and case: "CPU cooler", "case fans"
+	}
+	for _, k := range partKinds {
+		if has(k.words...) {
+			return k.key
+		}
+	}
+	return ""
+}
+
+// Missing lists the parts the build does not name. A CPU-only build needs
+// no GPU line.
+func (b Build) Missing() []string {
+	seen := map[string]bool{}
+	for _, p := range b.Parts {
+		seen[PartKind(p.Category)] = true
+	}
+	var out []string
+	for _, k := range partKinds[1:] {
+		if !seen[k.key] && !(k.key == "gpu" && b.Tier == "cpu_only") {
+			out = append(out, k.label)
+		}
+	}
+	return out
 }
 
 // Build is one quoted machine.
@@ -148,6 +227,9 @@ func Prompt(r Request, browses bool) string {
 			}
 			fmt.Fprintf(&b, "- %s: %s, %s: %s → %s tokens/s\n", s.Tier, s.Machine, s.Placement, report.TPS(s.GenEmpty), report.TPS(s.GenFull))
 		}
+		if n := r.Result.Settings.Parallel; n > 1 {
+			fmt.Fprintf(&b, "These are tokens/s PER USER with all %d users generating at once, each on its own context of %s tokens: every user's cache is read on every step, so the figure falls as users are added. The speed you quote, and the 5 tokens/s bar, are per user under that load.\n", n, report.Tokens(r.Result.Settings.Context))
+		}
 		b.WriteString("Scale these by memory bandwidth to estimate the builds you quote.\n\n")
 	}
 
@@ -157,7 +239,10 @@ Quote exactly two builds:
 2. target "full_gpu": the lowest-cost complete machine where the whole model and KV cache are in GPU memory: discrete GPUs meeting the full_gpu row, or an Apple Silicon Mac meeting the apple_silicon row. If the cheapest build already is this, quote it again.
 
 Rules:
-- Every build is complete: CPU, motherboard, RAM, GPU(s), NVMe storage (model files plus at least 100 GB), power supply (GPU and CPU power plus 30% headroom), case and CPU cooler. A Mac is one configured machine; add external storage only if needed.
+- Every build is complete and lists EVERY one of these parts on its own line, with exactly this "category": "GPU", "CPU", "Motherboard", "RAM", "Storage", "PSU", "Case", "Cooling". Storage holds the model files plus at least 100 GB; the power supply covers GPU and CPU power plus 30% headroom. Other lines (riser cables, extra fans, tax) come after them.
+- Name the exact product on every line: brand, model number and size ("AMD EPYC 7543P 32-core", "Intel Arc Pro B60 24 GB", "Samsung 990 PRO 2 TB"), never a description such as "8-channel server CPU" or "fast NVMe SSD". The CPU and the GPU model must be readable at a glance.
+- A Mac, or any machine sold complete, is one line with category "Machine" carrying its price. Still add the eight lines above for what is inside it (the chip and its CPU cores, its GPU cores, the memory, the SSD, the built-in power supply, cooling and enclosure), each with "included": true and unit_price 0. Add external storage only if needed.
+- A build that runs on the CPU alone still has a "GPU" line: item "none (runs on the CPU)", "included": true.
 - Meet the minimums above, rounding RAM and storage up to sizes that are sold. For multi-GPU builds pick a motherboard, case and PSU that fit that many cards.
 - Prefer new parts sold in ` + r.Country + `. You may mention cheaper used options in "notes".
 `)
@@ -165,7 +250,10 @@ Rules:
 		b.WriteString(`- The buyer is an enterprise. Quote business-appropriate hardware: workstation or server platforms with ECC memory where the build has one, workstation or datacenter GPUs where they make sense, new parts only, with warranty, from business resellers. Mention support and warranty terms in "notes". The "cheapest" build still has to be business-appropriate.
 `)
 	}
-	if r.Live != nil {
+	switch {
+	case r.Live != nil && r.drives:
+		b.WriteString(browsingRules(r.Live.shops()))
+	case r.Live != nil:
 		b.WriteString(`- Give every part a "query": a short search query with the brand and exact model, as you would type it into a shop's search box (e.g. "MSI RTX 4060 Ventus 2X 8GB"). Prices will be checked on live retailer pages afterwards, so estimate them now.
 `)
 	}
@@ -194,7 +282,9 @@ Reply with only this JSON object (no markdown fences, no text around it):
       "tier": "full_gpu | expert_offload | apple_silicon | cpu_only",
       "title": "short name of the build",
       "parts": [
-        {"category": "GPU", "item": "exact product name", "qty": 1, "unit_price": 0, "source": "retailer or note", "query": "brand + model"}
+        {"category": "GPU", "item": "exact product name", "qty": 1, "unit_price": 0, "source": "retailer or note", "query": "brand + model", "url": "the page you opened for it, if you drive a browser"},
+        {"category": "CPU", "...": "then Motherboard, RAM, Storage, PSU, Case, Cooling, each with the same fields"},
+        {"category": "Storage", "item": "built-in 1 TB SSD", "included": true}
       ],
       "total": 0,
       "expected_speed": "~N tokens/s",
@@ -204,7 +294,7 @@ Reply with only this JSON object (no markdown fences, no text around it):
   ],
   "notes": ["caveats, used-market options, availability"]
 }
-unit_price and total are plain numbers without currency symbols or thousands separators.`)
+unit_price and total are plain numbers without currency symbols or thousands separators. "included": true is only for a part that has no price of its own because another line already contains it.`)
 	return b.String()
 }
 
@@ -217,11 +307,28 @@ func Run(ctx context.Context, be Backend, r Request) (*Quote, error) {
 	if r.Today.IsZero() {
 		r.Today = time.Now()
 	}
+	// With live prices the model drives the browser itself, when the
+	// backend can hand it one.
+	driver, _ := be.(browserUser)
+	r.drives = r.Live != nil && r.Live.Session != nil && driver != nil
 	prompt := Prompt(r, be.Browses())
-	if r.Progress != nil {
-		r.Progress("Asking " + be.Name() + " for the builds…")
+	ctx = withActivity(ctx, r.Activity)
+	var (
+		reply string
+		pages []browse.Page
+		err   error
+	)
+	if r.drives {
+		if r.Progress != nil {
+			r.Progress(be.Name() + " is driving the browser to price the builds…")
+		}
+		reply, pages, err = driver.CompleteWithBrowser(ctx, system, prompt, r.Live)
+	} else {
+		if r.Progress != nil {
+			r.Progress("Asking " + be.Name() + " for the builds…")
+		}
+		reply, err = be.Complete(ctx, system, prompt)
 	}
-	reply, err := be.Complete(ctx, system, prompt)
 	if err != nil {
 		return nil, err
 	}
@@ -241,6 +348,10 @@ func Run(ctx context.Context, be Backend, r Request) (*Quote, error) {
 		}
 	}
 	q.Backend = be.Name()
+	if r.drives {
+		applyPages(q, pages, r)
+		return q, nil
+	}
 	if r.Live != nil {
 		if err := livePrices(ctx, be, r, q); err != nil {
 			if ctx.Err() != nil {
@@ -283,13 +394,30 @@ func Parse(reply string) (*Quote, error) {
 // normalize recomputes the total from the parts (models are bad at sums)
 // and fills missing quantities.
 func (b *Build) normalize() {
+	// The main parts first, always in the same order; then the rest as
+	// given, with tax and shipping last.
+	rank := func(p Part) int {
+		k := PartKind(p.Category)
+		for i, pk := range partKinds {
+			if pk.key == k {
+				return i
+			}
+		}
+		for _, w := range wordRe.FindAllString(strings.ToLower(p.Category), -1) {
+			if slices.Contains([]string{"tax", "taxes", "vat", "shipping", "duties", "duty"}, w) {
+				return len(partKinds) + 1
+			}
+		}
+		return len(partKinds)
+	}
+	sort.SliceStable(b.Parts, func(i, j int) bool { return rank(b.Parts[i]) < rank(b.Parts[j]) })
 	var sum float64
 	b.Unpriced = 0
 	for i := range b.Parts {
 		if b.Parts[i].Qty <= 0 {
 			b.Parts[i].Qty = 1
 		}
-		if b.Parts[i].UnitPrice <= 0 {
+		if b.Parts[i].UnitPrice <= 0 && !b.Parts[i].Included {
 			b.Unpriced++ // not free: the total below leaves it out
 		}
 		sum += float64(b.Parts[i].Qty) * float64(b.Parts[i].UnitPrice)

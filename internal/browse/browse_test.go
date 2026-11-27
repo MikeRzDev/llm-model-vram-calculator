@@ -176,3 +176,29 @@ func TestParsePriceCurrenciesAndSavings(t *testing.T) {
 		}
 	}
 }
+
+func TestReportLines(t *testing.T) {
+	var events []string
+	done, total := -1, -1
+	req := Request{OnEvent: func(kind, text string) { events = append(events, kind+"|"+text) }}
+	progress := func(d, n int) { done, total = d, n }
+	for line, isReport := range map[string]bool{
+		"progress 3 24": true,
+		`event {"kind": "page", "text": "https://www.bhphotovideo.com/c/product/1"}`: true,
+		`event {"kind": "price", "text": "1999.00 USD at B&H: RTX 5090"}`:            true,
+		"event not json":                     true, // ours, though unreadable: not an error to show
+		"skip https://x.example/p: Timeout":  false,
+		"Traceback (most recent call last):": false,
+	} {
+		if got := report(line, req, progress); got != isReport {
+			t.Errorf("report(%q) = %v", line, got)
+		}
+	}
+	if done != 3 || total != 24 || len(events) != 2 {
+		t.Errorf("progress %d/%d, events %q", done, total, events)
+	}
+	// No listener: still recognized, nothing to call.
+	if !report(`event {"kind":"page","text":"x"}`, Request{}, nil) || !report("progress 1 2", Request{}, nil) {
+		t.Error("lines without listeners")
+	}
+}

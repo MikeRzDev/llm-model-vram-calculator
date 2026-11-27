@@ -46,3 +46,34 @@ func TestMetalBudget(t *testing.T) {
 		}
 	}
 }
+
+func TestPerGPU(t *testing.T) {
+	h := Hardware{RAM: 64 * GB}
+	h.SetGPUs(4, 80*GB)
+	if h.VRAM != 320*GB || h.GPUs != 4 || h.PerGPU() != 80*GB {
+		t.Errorf("4 × 80 GiB: %+v", h)
+	}
+	// Changing the count keeps each card's size.
+	h.SetGPUs(2, h.PerGPU())
+	if h.VRAM != 160*GB || h.PerGPU() != 80*GB {
+		t.Errorf("2 × 80 GiB: %+v", h)
+	}
+	// The card keeps its name, with the new count.
+	h = Hardware{VRAM: 48 * GB, GPUs: 2, GPUName: "2× NVIDIA GeForce RTX 3090"}
+	h.SetGPUs(4, h.PerGPU())
+	if h.VRAM != 96*GB || h.GPUName != "4× NVIDIA GeForce RTX 3090" {
+		t.Errorf("4 × 3090: %+v", h)
+	}
+	h.SetGPUs(1, h.PerGPU())
+	if h.VRAM != 24*GB || h.GPUName != "NVIDIA GeForce RTX 3090" {
+		t.Errorf("1 × 3090: %+v", h)
+	}
+	h.SetGPUs(0, 24*GB)
+	if h.VRAM != 0 || h.GPUs != 0 || h.GPUName != "" || h.PerGPU() != 0 {
+		t.Errorf("no GPU: %+v", h)
+	}
+	// One pool (Apple Silicon, or a single card): per GPU is all of it.
+	if got := (Hardware{VRAM: 30 * GB, GPUs: 1, Unified: true}).PerGPU(); got != 30*GB {
+		t.Errorf("unified per GPU = %d", got)
+	}
+}

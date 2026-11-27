@@ -4,6 +4,7 @@
 package quote
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -16,6 +17,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"vramcalc/internal/browse"
 )
 
 // Providers are the supported backends.
@@ -23,11 +26,14 @@ var Providers = []string{"openai", "anthropic", "claude", "codex", "grok"}
 
 // LLM is the user's model configuration.
 type LLM struct {
-	Provider  string `json:"provider"`              // one of Providers
-	URL       string `json:"url,omitempty"`         // endpoint for openai / anthropic
-	Model     string `json:"model,omitempty"`       // model id (optional for most local servers)
-	APIKeyEnv string `json:"api_key_env,omitempty"` // env var holding the API key
-	APIKey    string `json:"-"`                     // never saved
+	Provider string `json:"provider"`        // one of Providers
+	URL      string `json:"url,omitempty"`   // endpoint for openai / anthropic
+	Model    string `json:"model,omitempty"` // model id (optional for most local servers)
+	// APIKey is read from the environment by Resolve. There is no flag,
+	// prompt or saved setting for it: vramcalc never asks for a key.
+	APIKey string `json:"-"`
+	// Effort is the reasoning effort for claude / codex ("" = the CLI's own).
+	Effort string `json:"effort,omitempty"`
 }
 
 // Backend sends one prompt and returns the model's final text reply.
@@ -65,6 +71,13 @@ func (c LLM) Resolve() (LLM, error) {
 	if !known {
 		return c, fmt.Errorf("unknown --llm %q (one of %s)", c.Provider, strings.Join(Providers, ", "))
 	}
+	var err error
+	if c.Effort, err = CleanEffort(c.Effort); err != nil {
+		return c, err
+	}
+	if c.Effort != "" && !HasCatalog(c.Provider) {
+		return c, fmt.Errorf("a reasoning effort (--llm-effort) applies to --llm claude or codex, not %s", c.Provider)
+	}
 	if c.APIKey == "" {
 		for _, env := range c.keyEnvs() {
 			if v := os.Getenv(env); v != "" {
@@ -80,11 +93,7 @@ func (c LLM) Resolve() (LLM, error) {
 // variables (OPENAI_API_KEY, ANTHROPIC_API_KEY) are only sent to the vendor's
 // own host, never to an arbitrary pasted endpoint.
 func (c LLM) keyEnvs() []string {
-	envs := []string{}
-	if c.APIKeyEnv != "" {
-		envs = append(envs, c.APIKeyEnv)
-	}
-	envs = append(envs, "VRAMCALC_LLM_KEY")
+	envs := []string{"VRAMCALC_LLM_KEY"}
 	host := ""
 	if u, err := url.Parse(c.URL); err == nil {
 		host = u.Hostname()
@@ -236,8 +245,8 @@ func (h *httpBackend) model(ctx context.Context) string {
 
 // Probe checks a backend without spending tokens: it lists an endpoint's
 // models, or runs a CLI's --version. It returns a one-line status and, for
-// endpoints, the model ids.
-func Probe(ctx context.Context, c LLM) (string, []string, error) {
+// endpoints, the models (CLIModels lists a CLI's).
+func Probe(ctx context.Context, c LLM) (string, []Model, error) {
 	c, err := c.Resolve()
 	if err != nil {
 		return "", nil, err
@@ -255,13 +264,13 @@ func Probe(ctx context.Context, c LLM) (string, []string, error) {
 		if len(ids) == 0 {
 			return "reachable; it lists no models (single-model servers accept any name)", nil, nil
 		}
-		return fmt.Sprintf("reachable; %d model(s): %s", len(ids), strings.Join(firstN(ids, 4), ", ")), ids, nil
+		return fmt.Sprintf("reachable; %d model(s): %s", len(ids), strings.Join(firstN(ids, 4), ", ")), idModels(ids), nil
 	case *cliBackend:
 		out, err := exec.CommandContext(ctx, b.bin, "--version").CombinedOutput()
 		if err != nil {
 			return "", nil, fmt.Errorf("%s --version failed: %v", b.bin, err)
 		}
-		v := strings.TrimSpace(lastLines(string(out), 1))
+		v := lastLines(strings.TrimSpace(string(out)), 1)
 		return fmt.Sprintf("found %s (%s); sign-in is checked when you quote", b.bin, v), nil, nil
 	}
 	return "", nil, nil
@@ -373,6 +382,28 @@ func snippet(b []byte) string {
 	return s
 }
 
+// CompleteWithBrowser lets the endpoint's model drive the Camoufox browser:
+// it asks for one tool call per chat turn (plain JSON, so it needs no
+// tool-calling API) until it writes its answer. The pages it read are
+// returned with the answer.
+func (h *httpBackend) CompleteWithBrowser(ctx context.Context, system, prompt string, lv *Live) (string, []browse.Page, error) {
+	var closeBrowser func()
+	tb := &toolbox{shops: lv.shops(), cur: lv.currencies(),
+		open: func() (Driver, error) {
+			d, done, err := lv.Session(ctx)
+			closeBrowser = done
+			return d, err
+		},
+		emit: func(a Activity) { emit(ctx, a.Kind, a.Text) }}
+	defer func() {
+		if closeBrowser != nil {
+			closeBrowser()
+		}
+	}()
+	reply, err := driveChat(ctx, h, system, prompt+chatToolRules(browserTools(tb.shops)), tb)
+	return reply, tb.Pages(), err
+}
+
 // ---- headless agent CLIs ----
 
 type cliBackend struct {
@@ -381,8 +412,15 @@ type cliBackend struct {
 }
 
 func (c *cliBackend) Name() string {
+	var opts []string
 	if c.cfg.Model != "" {
-		return fmt.Sprintf("%s headless (%s)", c.cfg.Provider, c.cfg.Model)
+		opts = append(opts, c.cfg.Model)
+	}
+	if c.cfg.Effort != "" {
+		opts = append(opts, c.cfg.Effort+" effort")
+	}
+	if len(opts) > 0 {
+		return fmt.Sprintf("%s headless (%s)", c.cfg.Provider, strings.Join(opts, ", "))
 	}
 	return c.cfg.Provider + " headless"
 }
@@ -392,28 +430,104 @@ func (c *cliBackend) Browses() bool { return true }
 // Complete runs the CLI in an empty temporary directory, so the agent sees
 // no project files, with only web tools (or a read-only sandbox) allowed.
 func (c *cliBackend) Complete(ctx context.Context, system, prompt string) (string, error) {
+	return c.run(ctx, system, prompt, "")
+}
+
+// CompleteWithBrowser runs the CLI with the Camoufox browser as its only
+// tools, served to it by this same program as an MCP server. What the
+// model does in the browser is reported as activity, and the pages it read
+// are returned with its answer.
+func (c *cliBackend) CompleteWithBrowser(ctx context.Context, system, prompt string, lv *Live) (string, []browse.Page, error) {
+	journal, err := newJournal(lv)
+	if err != nil {
+		return "", nil, err
+	}
+	defer os.RemoveAll(journal)
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		followJournal(journal, func(a Activity) { emit(ctx, a.Kind, a.Text) }, stop)
+	}()
+	reply, err := c.run(ctx, system, prompt, journal)
+	close(stop)
+	<-done
+	return reply, journalPagesRead(journal), err
+}
+
+// mcpName is the name the browser's MCP server is registered under.
+const mcpName = "browser"
+
+// run runs the CLI once. With a journal it gets the browser's MCP server
+// (see ServeBrowserMCP) instead of its own web tools.
+func (c *cliBackend) run(ctx context.Context, system, prompt, journal string) (string, error) {
 	dir, err := os.MkdirTemp("", "vramcalc-quote-")
 	if err != nil {
 		return "", err
 	}
 	defer os.RemoveAll(dir)
+	self, mcpArgs := "", []string{"--browser-mcp", journal}
+	if journal != "" {
+		if self, err = os.Executable(); err != nil {
+			return "", fmt.Errorf("cannot find this program to serve the browser: %w", err)
+		}
+	}
+	var tools, env []string
+	for _, t := range browserTools([]string{"x"}) {
+		tools = append(tools, "mcp__"+mcpName+"__"+t.Name)
+	}
 	full := system + "\n\n" + prompt
 	var args []string
 	stdin := full
 	lastFile := filepath.Join(dir, "last-message.txt")
 	switch c.cfg.Provider {
 	case "claude":
-		args = []string{"-p", "--output-format", "json",
-			"--tools", "WebSearch,WebFetch", "--allowedTools", "WebSearch,WebFetch",
-			"--strict-mcp-config", "--no-session-persistence"}
+		// stream-json: one event per line as it happens (searches, pages),
+		// ending with the result.
+		args = []string{"-p", "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--no-session-persistence"}
+		if journal == "" {
+			args = append(args, "--tools", "WebSearch,WebFetch", "--allowedTools", "WebSearch,WebFetch")
+		} else {
+			cfg, _ := json.Marshal(map[string]any{"mcpServers": map[string]any{
+				mcpName: map[string]any{"command": self, "args": mcpArgs}}})
+			args = append(args, "--tools", "", "--mcp-config", string(cfg), "--allowedTools", strings.Join(tools, ","))
+		}
 		if c.cfg.Model != "" {
 			args = append(args, "--model", c.cfg.Model)
 		}
+		if c.cfg.Effort != "" {
+			args = append(args, "--effort", c.cfg.Effort)
+		}
 	case "codex":
-		args = []string{"--search", "exec", "--skip-git-repo-check", "--ephemeral",
+		// --ignore-user-config: `-c mcp_servers=...` merges into the user's
+		// own server list instead of replacing it (Codex 0.170), so their
+		// config.toml, with its tool servers (chrome-devtools, node_repl,
+		// cua_repl...) and hooks, is not loaded at all. Auth still works.
+		args = []string{"exec", "--json", "--ignore-user-config", "--skip-git-repo-check", "--ephemeral",
 			"--sandbox", "read-only", "--color", "never", "-o", lastFile}
+		// Never the user's own browser, computer use, or ChatGPT apps and
+		// plugins (codex_apps: site deploys, page edits, its own web search):
+		// a quote must not open their Chrome or act on their machine or
+		// account.
+		for _, f := range []string{"browser_use", "browser_use_external", "in_app_browser", "computer_use", "apps", "plugins"} {
+			args = append(args, "--disable", f)
+		}
+		if journal == "" {
+			args = append([]string{"--search"}, args...) // its own web search
+		} else {
+			// The browser is the only tool server, its calls are approved up
+			// front (exec cannot ask), and Codex's own browsers and web
+			// search are off: the model drives Camoufox and nothing else.
+			q, _ := json.Marshal(self)
+			a, _ := json.Marshal(mcpArgs)
+			args = append(args,
+				"-c", fmt.Sprintf(`mcp_servers={%s={command=%s,args=%s,default_tools_approval_mode="approve"}}`, mcpName, q, a),
+				"-c", `web_search="disabled"`)
+		}
 		if c.cfg.Model != "" {
 			args = append(args, "-m", c.cfg.Model)
+		}
+		if c.cfg.Effort != "" {
+			args = append(args, "-c", `model_reasoning_effort="`+c.cfg.Effort+`"`)
 		}
 		args = append(args, "-")
 	case "grok":
@@ -421,11 +535,38 @@ func (c *cliBackend) Complete(ctx context.Context, system, prompt string) (strin
 		if err := os.WriteFile(pf, []byte(full), 0o600); err != nil {
 			return "", err
 		}
-		// dontAsk denies every tool call that would need approval (shell,
-		// file writes), so injected web content can't make it act locally;
-		// its web search stays available.
-		args = []string{"--prompt-file", pf, "--output-format", "plain", "--no-subagents",
+		// Grok offers far more than a quote may use: it reads files in every
+		// permission mode, and by default it loads the tool servers, skills
+		// and hooks of the user's Claude and Cursor setups (which is how a
+		// quote once drove their Chrome). So its built-in tools are cut to
+		// the ones named here, and those imports are off for the run.
+		args = []string{"--prompt-file", pf, "--output-format", "plain", "--no-subagents", "--no-memory",
 			"--permission-mode", "dontAsk"}
+		for _, vendor := range []string{"CLAUDE", "CURSOR"} {
+			for _, what := range []string{"MCPS", "SKILLS", "HOOKS", "RULES", "AGENTS"} {
+				env = append(env, "GROK_"+vendor+"_"+what+"_ENABLED=false")
+			}
+		}
+		if journal == "" {
+			args = append(args, "--tools", "web_search,web_fetch") // its own web search, nothing else
+		} else {
+			// The browser's tool server comes from the project config of
+			// this empty directory. Folder trust is what would stop a
+			// project's server from starting; here the project is ours.
+			q, _ := json.Marshal(self)
+			a, _ := json.Marshal(mcpArgs)
+			conf := fmt.Sprintf("[mcp_servers.%s]\ncommand = %s\nargs = %s\nenabled = true\n", mcpName, q, a)
+			if err := os.MkdirAll(filepath.Join(dir, ".grok"), 0o700); err != nil {
+				return "", err
+			}
+			if err := os.WriteFile(filepath.Join(dir, ".grok", "config.toml"), []byte(conf), 0o600); err != nil {
+				return "", err
+			}
+			env = append(env, "GROK_FOLDER_TRUST=0")
+			// todo_write is harmless and keeps the allowlist non-empty; the
+			// gateway to tool servers (search_tool, use_tool) stays with it.
+			args = append(args, "--disable-web-search", "--tools", "todo_write", "--allow", "MCPTool("+mcpName+"__*)")
+		}
 		if c.cfg.Model != "" {
 			args = append(args, "-m", c.cfg.Model)
 		}
@@ -434,33 +575,83 @@ func (c *cliBackend) Complete(ctx context.Context, system, prompt string) (strin
 	cmd := exec.CommandContext(ctx, c.bin, args...)
 	cmd.Dir = dir
 	cmd.Stdin = strings.NewReader(stdin)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if err := cmd.Run(); err != nil {
+	if len(env) > 0 {
+		cmd.Env = append(os.Environ(), env...)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	pipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return "", err
+	}
+	if err := cmd.Start(); err != nil {
+		return "", fmt.Errorf("%s did not start: %w", c.cfg.Provider, err)
+	}
+	// Read the output as it comes: every line of claude and codex is an
+	// event, reported as activity so the wait shows what is going on.
+	var (
+		plain  bytes.Buffer // output that is not events (grok)
+		result []byte       // claude's result event
+		last   string       // codex's latest message
+		tail   []string     // the last lines, for an error message
+	)
+	rd := bufio.NewReaderSize(pipe, 1<<20)
+	for {
+		line, rerr := rd.ReadBytes('\n')
+		if text := bytes.TrimSpace(line); len(text) > 0 {
+			switch c.cfg.Provider {
+			case "claude":
+				if claudeEvent(ctx, text) {
+					result = append([]byte(nil), text...)
+				}
+			case "codex":
+				if m := codexEvent(ctx, text); m != "" {
+					last = m
+				}
+			default:
+				plain.Write(line)
+			}
+			if tail = append(tail, snippet(text)); len(tail) > 6 {
+				tail = tail[1:]
+			}
+		}
+		if rerr != nil {
+			break
+		}
+	}
+	if err := cmd.Wait(); err != nil {
 		if ctx.Err() != nil {
 			return "", fmt.Errorf("%s timed out: %w", c.cfg.Provider, ctx.Err())
 		}
+		if result != nil { // claude says why in its result
+			if _, rerr := claudeResult(result); rerr != nil {
+				return "", rerr
+			}
+		}
 		msg := strings.TrimSpace(stderr.String())
 		if msg == "" {
-			msg = strings.TrimSpace(stdout.String())
+			msg = strings.Join(tail, "\n")
 		}
 		return "", fmt.Errorf("%s failed (%v): %s", c.cfg.Provider, err, snippet([]byte(lastLines(msg, 6))))
 	}
 	switch c.cfg.Provider {
 	case "claude":
-		return claudeResult(stdout.Bytes())
+		if result == nil {
+			return "", fmt.Errorf("no result in claude output: %s", snippet([]byte(strings.Join(tail, "\n"))))
+		}
+		return claudeResult(result)
 	case "codex":
 		b, err := os.ReadFile(lastFile)
 		if err != nil || len(bytes.TrimSpace(b)) == 0 {
-			return stdout.String(), nil
+			return last, nil
 		}
 		return string(b), nil
 	}
-	return stdout.String(), nil
+	return plain.String(), nil
 }
 
-// claudeResult extracts the final answer from `claude -p --output-format
-// json`: either one result object or a list of events ending with one.
+// claudeResult extracts the final answer from claude's result event (or
+// from a list of events ending with one, as --output-format json prints).
 func claudeResult(raw []byte) (string, error) {
 	type result struct {
 		Type    string `json:"type"`

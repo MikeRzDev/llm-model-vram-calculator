@@ -155,3 +155,58 @@ func TestSpeedNeverInfinite(t *testing.T) {
 		}
 	}
 }
+
+// usersOn is the speed row for n parallel users, each with its own cache.
+func usersOn(w *model.Weights, a *model.Arch, mc Machine, n int) SpeedRow {
+	in := Input{Variant: &source.Variant{Format: source.FormatGGUF, Weights: w}, Arch: a}
+	s := Settings{Context: 8192, Parallel: n, GPUOverhead: G / 2}
+	kv := synthKV(len(w.Layers), int64(n)*G/16)
+	return newSpeedInputs(in, s, w, kv, G/4).onMachine(mc)
+}
+
+// The figures are what each user gets with all users active on full
+// contexts: the level the machine can promise to every one of them.
+func TestSpeedParallelUsers(t *testing.T) {
+	gpu := Machine{Tier: "t", PerGPU: 96, MaxGPUs: 1, GPUBW: 1000, GPUTFLOPS: 100, RAMBW: 90, CPUTFLOPS: 2}
+	dense := withParams(synth(32, G/4, 0, G/2, G/2))
+	a := &model.Arch{Layers: 32}
+	one, eight := usersOn(dense, a, gpu, 1), usersOn(dense, a, gpu, 8)
+	if one.Users != 1 || eight.Users != 8 || one.Placement != "all on GPU" || eight.Placement != "all on GPU" {
+		t.Fatalf("rows: %+v / %+v", one, eight)
+	}
+	// Every user's cache is read on every step: a user gets less than alone.
+	if eight.GenFull >= one.GenFull*0.6 {
+		t.Errorf("8 users on full contexts: %.1f tok/s each, alone %.1f", eight.GenFull, one.GenFull)
+	}
+	// The machine as a whole still does more, though not 8 times more.
+	if total := 8 * eight.GenFull; total <= one.GenFull || total >= 8*one.GenFull {
+		t.Errorf("total with 8 users %.1f tok/s, one user %.1f", total, one.GenFull)
+	}
+	// With empty contexts a dense model shares its weights across the batch:
+	// only the arithmetic for the other tokens is added.
+	if eight.GenEmpty >= one.GenEmpty || eight.GenEmpty < one.GenEmpty*0.7 {
+		t.Errorf("empty contexts: %.1f tok/s each with 8 users, %.1f alone", eight.GenEmpty, one.GenEmpty)
+	}
+	// A prompt batch is shared by the users.
+	if d := eight.Prompt*8 - one.Prompt; math.Abs(d) > one.Prompt*0.01 {
+		t.Errorf("prompt: %.1f tok/s each with 8 users, %.1f alone", eight.Prompt, one.Prompt)
+	}
+
+	// MoE: every user's token routes to its own experts, so more of them are
+	// read per step, up to all of them.
+	moe := withParams(synth(40, G/8, 2*G, G/2, G/2))
+	am := &model.Arch{Layers: 40, Experts: 128, ExpertsUsed: 8}
+	big := gpu
+	big.PerGPU = 192
+	m1, m16, m512 := usersOn(moe, am, big, 1), usersOn(moe, am, big, 16), usersOn(moe, am, big, 512)
+	if m16.GenEmpty >= m1.GenEmpty*0.5 || m512.GenEmpty >= m16.GenEmpty {
+		t.Errorf("MoE, empty contexts: %.1f alone, %.1f with 16, %.2f with 512", m1.GenEmpty, m16.GenEmpty, m512.GenEmpty)
+	}
+	si := newSpeedInputs(Input{Arch: am}, Settings{Parallel: 16}, moe, synthKV(40, G), 0)
+	if want := 1 - math.Pow(1-8.0/128, 16); math.Abs(si.fracLoad-want) > 1e-9 || si.frac != 8.0/128 {
+		t.Errorf("experts read per step: %.4f, want %.4f (one token: %.4f)", si.fracLoad, want, si.frac)
+	}
+	if one := newSpeedInputs(Input{Arch: am}, Settings{Parallel: 1}, moe, synthKV(40, G), 0); one.fracLoad != one.frac {
+		t.Errorf("one user reads %.4f of the experts, not %.4f", one.fracLoad, one.frac)
+	}
+}

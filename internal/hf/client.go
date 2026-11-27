@@ -108,6 +108,26 @@ type ModelInfo struct {
 		Architecture  string `json:"architecture"`
 		ContextLength int64  `json:"context_length"`
 	} `json:"gguf"`
+	CardData *struct {
+		BaseModel json.RawMessage `json:"base_model"` // a repo id, or a list of them
+	} `json:"cardData"`
+}
+
+// BaseModel is the one repo the card names as its base model ("" when it
+// names none, or several, as a merge does).
+func (mi *ModelInfo) BaseModel() string {
+	if mi == nil || mi.CardData == nil || len(mi.CardData.BaseModel) == 0 {
+		return ""
+	}
+	var one string
+	if json.Unmarshal(mi.CardData.BaseModel, &one) == nil {
+		return one
+	}
+	var list []string
+	if json.Unmarshal(mi.CardData.BaseModel, &list) == nil && len(list) == 1 {
+		return list[0]
+	}
+	return ""
 }
 
 // ModelInfo fetches repo metadata.

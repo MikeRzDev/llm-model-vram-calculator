@@ -38,7 +38,7 @@ func (m *appModel) checkBrowser() tea.Cmd {
 // beginQuote starts a quote, first making sure live prices can run.
 func (m *appModel) beginQuote() tea.Cmd {
 	m.skipLive = false
-	if !m.cfg.Quote.LivePrices.Enabled || (m.browserStatus != "" && m.browserErr == "") {
+	if m.cfg.Quote.LivePrices.Off || (m.browserStatus != "" && m.browserErr == "") {
 		return m.startQuote()
 	}
 	m.showQuote, m.quoteRes, m.quoteErr, m.quoteScroll = true, nil, "", 0
@@ -124,7 +124,7 @@ func (m appModel) handleOfferKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, m.startQuote()
 	case "s":
 		m.offerInstall, m.pendingQuote, m.showQuote = false, false, false
-		m.openSetup("")
+		return m, m.openSetup("")
 	case "esc", "q":
 		m.offerInstall, m.pendingQuote, m.showQuote = false, false, false
 	}
@@ -148,18 +148,18 @@ func (m appModel) offerLines(width int) []string {
 			line = "starting…"
 		}
 		return []string{
-			m.spin.View() + " Installing the browser for live prices (~2.4 GB, once)…",
+			m.spin.View() + " Installing the browser the model drives (~2.4 GB, once)…",
 			"",
 			styleDim.Render(shorten(line, width)),
 			"",
 			styleDim.Render("The quote starts by itself when the install finishes. esc hides this; the install continues."),
 		}
 	}
-	why := "Live prices are on, but the Camoufox browser that reads retailer pages is not installed."
+	why := "The model drives a real browser (Camoufox) to read prices, and it is not installed yet."
 	how := fmt.Sprintf("y installs Camoufox %s through uv (~2.4 GB, once).", browse.CamoufoxVersion)
 	if browse.IsNoUV(fmt.Errorf("%s", m.browserErr)) {
 		cmd, runnable := browse.UVInstallHint()
-		why = "Live prices are on, but they need uv (a Python tool runner) to run the Camoufox browser."
+		why = "The model drives a real browser (Camoufox) to read prices; it needs uv (a Python tool runner), which is not installed."
 		if runnable {
 			how = "y runs `" + cmd + "`, then installs Camoufox through uv (~2.4 GB, once)."
 		} else {
@@ -172,7 +172,7 @@ func (m appModel) offerLines(width int) []string {
 		keys = styleBold.Render("y") + " install now   "
 	}
 	lines = append(lines, keys+styleBold.Render("n")+" quote with model estimates this time   "+
-		styleBold.Render("s")+" setup (turn live prices off)   "+styleBold.Render("esc")+" cancel")
+		styleBold.Render("s")+" setup (turn the browser off)   "+styleBold.Render("esc")+" cancel")
 	if m.browserErr != "" && !strings.Contains(m.browserErr, "not installed") && !browse.IsNoUV(fmt.Errorf("%s", m.browserErr)) {
 		lines = append(lines, "", styleErr.Render(shorten("last error: "+m.browserErr, width)))
 	}

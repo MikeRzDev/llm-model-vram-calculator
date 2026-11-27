@@ -4,6 +4,7 @@ package calc
 
 import (
 	"fmt"
+	"math"
 	"path"
 	"strings"
 
@@ -70,10 +71,18 @@ type Result struct {
 	Plan         planner.Plan `json:"plan"`
 	MaxCtxGPU    int          `json:"max_context_on_gpu"`
 	MaxCtxAny    int          `json:"max_context_that_fits"`
-	Command      string       `json:"suggested_command"`
-	MinSpec      MinSpec      `json:"min_specs"`
-	Speed        []SpeedRow   `json:"speed_estimate"`
-	Notes        []string     `json:"notes,omitempty"`
+	// MaxParGPU and MaxParAny are the most parallel sequences (users), each
+	// with the configured context, that fit fully on the GPU / at all.
+	MaxParGPU int `json:"max_parallel_on_gpu"`
+	MaxParAny int `json:"max_parallel_that_fits"`
+	// MaxParGPUTPS and MaxParAnyTPS are the generation tokens/s each of
+	// those users gets on this machine when all are active on full contexts.
+	MaxParGPUTPS float64    `json:"max_parallel_on_gpu_tps,omitempty"`
+	MaxParAnyTPS float64    `json:"max_parallel_that_fits_tps,omitempty"`
+	Command      string     `json:"suggested_command"`
+	MinSpec      MinSpec    `json:"min_specs"`
+	Speed        []SpeedRow `json:"speed_estimate"`
+	Notes        []string   `json:"notes,omitempty"`
 }
 
 // SettingsOut is the JSON form of Settings.
@@ -189,6 +198,8 @@ func Run(in Input, s Settings) Result {
 	res.Total = w.Resident() + res.MMProjBytes + res.DraftBytes + res.DraftContext + res.KV.TotalBytes + res.Compute
 	res.Plan = place(in, s, w, res.KV, res.Compute)
 	res.MaxCtxGPU, res.MaxCtxAny = maxContexts(in, s, w)
+	res.MaxParGPU, res.MaxParAny = maxParallel(in, s, w)
+	res.MaxParGPUTPS, res.MaxParAnyTPS = speedWith(in, s, w, res.MaxParGPU), speedWith(in, s, w, res.MaxParAny)
 	res.Command = command(in, s, res)
 	res.MinSpec = minSpecs(in, s, w, res.KV, res.Compute)
 	res.Speed = speedLadder(newSpeedInputs(in, s, w, res.KV, res.Compute), res.Plan, s.HW)
@@ -202,7 +213,12 @@ func Run(in Input, s Settings) Result {
 		res.Notes = append(res.Notes, "system RAM is unknown and treated as unlimited; set it with --ram (or the RAM row in the TUI)")
 	}
 	if a.MaxContext > 0 && s.Context > a.MaxContext {
-		res.Notes = append(res.Notes, fmt.Sprintf("context %d is beyond the %d tokens the model was trained for", s.Context, a.MaxContext))
+		if y := yarnFor(a, s.Context); y != nil {
+			res.Notes = append(res.Notes, fmt.Sprintf("context %d is beyond the %d tokens the model was trained for: it runs with YaRN, RoPE scaled %g× over the native %d, as the model card documents (static YaRN can cost some quality on short texts)",
+				s.Context, a.MaxContext, y.Factor, y.OrigContext))
+		} else {
+			res.Notes = append(res.Notes, fmt.Sprintf("context %d is beyond the %d tokens the model was trained for", s.Context, a.MaxContext))
+		}
 	}
 	if s.Draft != nil && res.DraftContext == 0 {
 		res.Notes = append(res.Notes, "the draft model's own KV cache is not included (its header was not read)")
@@ -263,6 +279,42 @@ func MaxContextLimit(a *model.Arch) int {
 	return 131072
 }
 
+// YaRNContext is the longest context the model card's YaRN recipe
+// reaches, when that is beyond the trained length; 0 otherwise.
+func YaRNContext(a *model.Arch) int {
+	if a == nil || a.YaRN == nil || a.MaxContext <= 0 {
+		return 0
+	}
+	if c := a.YaRN.Context(); c > a.MaxContext {
+		return c
+	}
+	return 0
+}
+
+// ContextCeiling is the longest context to offer: the trained length, or
+// further when the model card documents a YaRN extension.
+func ContextCeiling(a *model.Arch) int {
+	if c := YaRNContext(a); c > 0 {
+		return c
+	}
+	return MaxContextLimit(a)
+}
+
+// yarnFor is the YaRN setting a context of ctx tokens per sequence runs
+// with: nil within the trained length or past what the card documents,
+// else the card's recipe with the factor cut to what ctx needs (a smaller
+// factor costs less quality on short texts).
+func yarnFor(a *model.Arch, ctx int) *model.YaRN {
+	if ctx <= a.MaxContext || ctx > YaRNContext(a) {
+		return nil
+	}
+	y := *a.YaRN
+	if f := math.Ceil(float64(ctx)/float64(y.OrigContext)*100) / 100; f < y.Factor {
+		y.Factor = f
+	}
+	return &y
+}
+
 func maxContexts(in Input, s Settings, w *model.Weights) (gpu, any int) {
 	limit := MaxContextLimit(in.Arch)
 	verdictAt := func(ctx int) planner.Verdict {
@@ -296,6 +348,53 @@ func maxContexts(in Input, s Settings, w *model.Weights) (gpu, any int) {
 	return
 }
 
+// speedWith is the generation speed each of n parallel users gets on the
+// configured machine with every context full (0 for n = 0).
+func speedWith(in Input, s Settings, w *model.Weights, n int) float64 {
+	if n <= 0 {
+		return 0
+	}
+	s.Parallel = n
+	kv := estimate.EstimateKV(in.Arch, s.opts())
+	compute := estimate.Compute(in.Arch, s.opts())
+	return newSpeedInputs(in, s, w, kv, compute).onYours(place(in, s, w, kv, compute), s.HW).GenFull
+}
+
+// MaxParallel is where the search for parallel sequences stops.
+const MaxParallel = 4096
+
+// maxParallel finds the most parallel sequences of s.Context tokens each
+// that fit fully on the GPU, and that fit at all. Each one adds its own KV
+// cache (and logits row); 0 means not known (no architecture).
+func maxParallel(in Input, s Settings, w *model.Weights) (gpu, any int) {
+	if in.Arch == nil || in.Arch.Layers == 0 {
+		return 0, 0
+	}
+	verdictAt := func(n int) planner.Verdict {
+		s2 := s
+		s2.Parallel = n
+		kv := estimate.EstimateKV(in.Arch, s2.opts())
+		return place(in, s2, w, kv, estimate.Compute(in.Arch, s2.opts())).Verdict
+	}
+	search := func(ok func(planner.Verdict) bool) int {
+		lo, hi := 0, MaxParallel
+		for lo < hi {
+			mid := (lo + hi + 1) / 2
+			if ok(verdictAt(mid)) {
+				lo = mid
+			} else {
+				hi = mid - 1
+			}
+		}
+		return lo
+	}
+	if s.HW.VRAM > 0 {
+		gpu = search(func(v planner.Verdict) bool { return v == planner.FitsGPU })
+	}
+	any = search(func(v planner.Verdict) bool { return v != planner.DoesNotFit })
+	return
+}
+
 func command(in Input, s Settings, r Result) string {
 	p := r.Plan
 	repo := in.Repo.Ref.Repo
@@ -307,6 +406,9 @@ func command(in Input, s Settings, r Result) string {
 		// on one shared cache, which enlarges the sliding-window cache and
 		// the compute buffer beyond this estimate.
 		fmt.Fprintf(&b, "llama-server -hf %s:%s -c %d -np %d", repo, in.Variant.Name, s.Context*s.Parallel, s.Parallel)
+		if y := yarnFor(in.Arch, s.Context); y != nil {
+			fmt.Fprintf(&b, " --rope-scaling yarn --rope-scale %g --yarn-orig-ctx %d", y.Factor, y.OrigContext)
+		}
 		// -ngl counts the output layer and any NextN / MTP blocks stored
 		// after the backbone, so a partial offload has to add them.
 		nglFlag := p.NGLFlag()
@@ -367,6 +469,9 @@ func command(in Input, s Settings, r Result) string {
 		}
 		var b strings.Builder
 		fmt.Fprintf(&b, "vllm serve %s --max-model-len %d", repo, s.Context)
+		if y := yarnFor(in.Arch, s.Context); y != nil {
+			fmt.Fprintf(&b, ` --rope-scaling '{"rope_type":"yarn","factor":%g,"original_max_position_embeddings":%d}'`, y.Factor, y.OrigContext)
+		}
 		if s.HW.GPUs > 1 {
 			fmt.Fprintf(&b, " --tensor-parallel-size %d", s.HW.GPUs)
 		}

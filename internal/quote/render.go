@@ -96,7 +96,10 @@ func (q *Quote) Write(w io.Writer) {
 				ref = fmt.Sprintf(" [%d]", len(sources))
 			}
 			price := Money(float64(p.Qty)*float64(p.UnitPrice), "")
-			if livePriced && !p.Live {
+			switch {
+			case p.Included:
+				price = "incl." // inside another line, or not needed
+			case livePriced && !p.Live:
 				price = "≈" + price // model estimate among live prices
 			}
 			fmt.Fprintf(tw, "  %s\t%s\t%s%s%s\n", p.Category, price, qty, p.Item, ref)
@@ -109,6 +112,9 @@ func (q *Quote) Write(w io.Writer) {
 		tw.Flush()
 		for i, s := range sources {
 			fmt.Fprintf(w, "    [%d] %s\n", i+1, s)
+		}
+		if miss := b.Missing(); len(miss) > 0 {
+			fmt.Fprintf(w, "  ! Not listed by the model: %s. The build is incomplete without them; re-run the quote, or price them yourself.\n", strings.Join(miss, ", "))
 		}
 		if b.Speed != "" {
 			fmt.Fprintf(w, "  Expected speed: %s\n", b.Speed)

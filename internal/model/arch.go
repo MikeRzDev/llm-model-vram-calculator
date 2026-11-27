@@ -34,14 +34,17 @@ type Arch struct {
 	QKRopeDim   int    `json:"qk_rope_dim,omitempty"`
 	// KOnly: the engine caches keys only (llama.cpp's MLA layout: one head
 	// of rank + rope elements per token, values rebuilt from it).
-	KOnly          bool        `json:"k_only,omitempty"`
-	Window         int         `json:"sliding_window,omitempty"`
-	LayerKinds     []LayerKind `json:"layer_kinds,omitempty"` // nil = all full attention
-	MaxContext     int         `json:"max_context"`
-	Vocab          int         `json:"vocab"`
-	Experts        int         `json:"experts,omitempty"`
-	ExpertsUsed    int         `json:"experts_used,omitempty"`
-	SharedKVLayers int         `json:"shared_kv_layers,omitempty"` // trailing layers reusing earlier KV (Gemma 3n)
+	KOnly      bool        `json:"k_only,omitempty"`
+	Window     int         `json:"sliding_window,omitempty"`
+	LayerKinds []LayerKind `json:"layer_kinds,omitempty"` // nil = all full attention
+	MaxContext int         `json:"max_context"`
+	// YaRN is the context extension the model card documents beyond
+	// MaxContext (nil when it documents none).
+	YaRN           *YaRN `json:"yarn,omitempty"`
+	Vocab          int   `json:"vocab"`
+	Experts        int   `json:"experts,omitempty"`
+	ExpertsUsed    int   `json:"experts_used,omitempty"`
+	SharedKVLayers int   `json:"shared_kv_layers,omitempty"` // trailing layers reusing earlier KV (Gemma 3n)
 
 	// Sizes that drive the compute buffer.
 	FFN          int `json:"ffn,omitempty"`            // feed-forward width (the largest layer's)

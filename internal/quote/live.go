@@ -21,6 +21,28 @@ type Live struct {
 	Retailers []browse.Retailer // empty: search engine fallback
 	Proxy     *browse.Proxy
 	PerShop   int // product pages per retailer and part (default 3)
+	// Session opens a browser for the model to drive, and returns how to
+	// close it. Without it the model cannot drive, and vramcalc looks the
+	// parts up itself (Browser.Lookup) and has the model pick among them.
+	Session func(ctx context.Context) (Driver, func(), error)
+}
+
+// currencies is the currency each retailer prices in, by name.
+func (lv *Live) currencies() map[string]string {
+	m := map[string]string{}
+	for _, r := range lv.Retailers {
+		m[r.Name] = r.Currency
+	}
+	return m
+}
+
+// shops are the names of the retailers.
+func (lv *Live) shops() []string {
+	var n []string
+	for _, r := range lv.Retailers {
+		n = append(n, r.Name)
+	}
+	return n
 }
 
 // candidate is a parsed listing offered to the model for one part.
@@ -50,6 +72,9 @@ func livePrices(ctx context.Context, be Backend, r Request, q *Quote) error {
 	var jobs []browse.Job
 	for bi, b := range q.Builds {
 		for pi, p := range b.Parts {
+			if p.Included {
+				continue // no price of its own to look up
+			}
 			query := strings.TrimSpace(p.Query)
 			if query == "" {
 				query = p.Item
@@ -80,7 +105,13 @@ func livePrices(ctx context.Context, be Backend, r Request, q *Quote) error {
 	if per <= 0 {
 		per = 3
 	}
-	req := browse.Request{Retailers: lv.Retailers, Proxy: lv.Proxy, MaxResults: per, Concurrent: 3, Delay: 1.2, Jobs: jobs}
+	req := browse.Request{Retailers: lv.Retailers, Proxy: lv.Proxy, MaxResults: per, Concurrent: 3, Delay: 1.2, Jobs: jobs,
+		OnEvent: func(kind, text string) {
+			if kind == "page" {
+				text = pageName(text)
+			}
+			emit(ctx, kind, text)
+		}}
 	results, err := lv.Browser.Lookup(ctx, req, func(done, total int) {
 		progress(fmt.Sprintf("Checked %d/%d parts on %s…", done, total, shops))
 	})

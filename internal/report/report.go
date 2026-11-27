@@ -80,7 +80,11 @@ func ArchLine(a *model.Arch) string {
 		parts = append(parts, fmt.Sprintf("%d MTP layers", a.DraftLayers))
 	}
 	if a.MaxContext > 0 {
-		parts = append(parts, "max ctx "+Tokens(a.MaxContext))
+		ctx := "max ctx " + Tokens(a.MaxContext)
+		if y := a.YaRN; y != nil && y.Context() > a.MaxContext {
+			ctx += fmt.Sprintf(" (%s with YaRN %g×)", Tokens(y.Context()), y.Factor)
+		}
+		parts = append(parts, ctx)
 	}
 	return strings.Join(parts, " · ")
 }
@@ -90,8 +94,10 @@ func HardwareLine(h hw.Hardware) string {
 	switch {
 	case h.Unified:
 		return fmt.Sprintf("%s unified memory (GPU working-set limit %s)%s", Bytes(h.RAM), Bytes(h.VRAM), nameSuffix(h))
+	case h.VRAM > 0 && h.GPUs > 1:
+		return fmt.Sprintf("%d GPUs × %s VRAM (%s in total), %s RAM%s", h.GPUs, Bytes(h.PerGPU()), Bytes(h.VRAM), Bytes(h.RAM), nameSuffix(h))
 	case h.VRAM > 0:
-		return fmt.Sprintf("%s VRAM on %d GPU(s), %s RAM%s", Bytes(h.VRAM), max(h.GPUs, 1), Bytes(h.RAM), nameSuffix(h))
+		return fmt.Sprintf("1 GPU with %s VRAM, %s RAM%s", Bytes(h.VRAM), Bytes(h.RAM), nameSuffix(h))
 	default:
 		return fmt.Sprintf("no GPU, %s RAM", Bytes(h.RAM))
 	}
@@ -174,6 +180,12 @@ func Detail(w io.Writer, r calc.Result) {
 	}
 	if r.MaxCtxGPU > 0 || r.MaxCtxAny > 0 {
 		fmt.Fprintf(w, "   Max context: %s fully on GPU, %s with offload\n", ctxOrNone(r.MaxCtxGPU), ctxOrNone(r.MaxCtxAny))
+	}
+	if l := MaxParallelLine(r); l != "" {
+		fmt.Fprintf(w, "   Max parallel users: %s\n", l)
+	}
+	if speed, note, ok := YourSpeed(r); ok {
+		fmt.Fprintf(w, "   Expected speed: %s\n                   (%s; --speed compares machines)\n", speed, note)
 	}
 	fmt.Fprintf(w, "\nSuggested:\n  %s\n", r.Command)
 	for _, n := range r.Notes {
@@ -356,14 +368,71 @@ func SpeedLines(r calc.Result) [][5]string {
 	return out
 }
 
+// MaxParallelLine says how many parallel users (sequences) of the current
+// context length the hardware holds; "" when that is not known.
+func MaxParallelLine(r calc.Result) string {
+	if r.MaxParGPU == 0 && r.MaxParAny == 0 {
+		if r.Arch == nil || r.Arch.Layers == 0 {
+			return ""
+		}
+		return "none at " + Tokens(r.Settings.Context) + " context each"
+	}
+	n := func(v int, tps float64) string {
+		s := strconv.Itoa(v)
+		switch {
+		case v == 0:
+			return "none"
+		case v >= calc.MaxParallel:
+			s += "+"
+		}
+		if tps > 0 {
+			s += " (" + TPS(tps) + " tok/s each)"
+		}
+		return s
+	}
+	return fmt.Sprintf("%s fully on GPU · %s with offload, each with a full %s context and all generating at once",
+		n(r.MaxParGPU, r.MaxParGPUTPS), n(r.MaxParAny, r.MaxParAnyTPS), Tokens(r.Settings.Context))
+}
+
+// YourSpeed is the expected speed on the configured hardware, and a note
+// on what the figure assumes. ok is false when the config does not fit.
+func YourSpeed(r calc.Result) (speed, note string, ok bool) {
+	for _, s := range r.Speed {
+		if s.Tier != "yours" || !s.Fits {
+			continue
+		}
+		gen := TPS(s.GenEmpty)
+		if full := TPS(s.GenFull); full != gen {
+			gen += " → " + full + " tok/s generating (empty → full context)"
+		} else {
+			gen += " tok/s generating"
+		}
+		speed = gen + " · " + TPS(s.Prompt) + " tok/s prompt"
+		note = "estimate, about ±30%"
+		if n := r.Settings.Parallel; n > 1 {
+			speed += " · per user"
+			note = fmt.Sprintf("with all %d users active at once, each on its own %s context (%s → %s tok/s in total) · modelled, not measured",
+				n, Tokens(r.Settings.Context), TPS(s.GenEmpty*float64(n)), TPS(s.GenFull*float64(n)))
+		}
+		if s.Assumed != "" {
+			note += " · assumes " + s.Assumed
+		}
+		return speed, note, true
+	}
+	return "", "", false
+}
+
 // SpeedNote explains the estimate and any assumptions about this machine.
 func SpeedNote(r calc.Result) []string {
+	ub := strconv.Itoa(max(r.Settings.UBatch, 1))
 	n := []string{
-		"tokens/s for one sequence: generation at an empty → full context, prompt processing at -ub " + strconv.Itoa(max(r.Settings.UBatch, 1)) + ".",
+		"tokens/s for one sequence: generation at an empty → full context, prompt processing at -ub " + ub + ".",
 		"Estimate from memory bandwidth (generation) and compute + PCIe (prompts), about ±30%; reference machines assume enough RAM.",
 	}
-	if r.Settings.Parallel > 1 {
-		n = append(n, fmt.Sprintf("With %d parallel sequences, total throughput is higher (up to ~%d× while bandwidth bound).", r.Settings.Parallel, r.Settings.Parallel))
+	if p := r.Settings.Parallel; p > 1 {
+		n[0] = fmt.Sprintf("tokens/s PER USER with all %d users active at once, each on its own %s context: generation with the contexts empty → full, prompt processing at -ub %s shared between them.",
+			p, Tokens(r.Settings.Context), ub)
+		n = append(n, fmt.Sprintf("The machine's total is %d times the figure. Each decoding step reads the shared weights once, plus the experts and the cache of every user, so a user gets less than when alone. The multi-user figures are modelled from that, not measured.", p))
 	}
 	for _, s := range r.Speed {
 		if s.Tier == "yours" && s.Assumed != "" {
@@ -395,7 +464,7 @@ func SpeedSummary(w io.Writer, rs []calc.Result) {
 		return
 	}
 	r0 := rs[0]
-	fmt.Fprintf(w, "Model:    %s\nSettings: context %s × %d seq, KV cache %s\n\nGeneration tok/s at an empty context:\n\n",
+	fmt.Fprintf(w, "Model:    %s\nSettings: context %s × %d seq, KV cache %s\n\nGeneration tok/s at an empty context (per user, with every parallel user active):\n\n",
 		r0.Repo, Tokens(r0.Settings.Context), r0.Settings.Parallel, r0.Settings.KVType)
 	tw := tabwriter.NewWriter(w, 2, 4, 2, ' ', tabwriter.AlignRight)
 	head := "Variant\tTotal\t"

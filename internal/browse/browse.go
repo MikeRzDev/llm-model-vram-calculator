@@ -96,6 +96,10 @@ type Request struct {
 	Concurrent int        `json:"concurrency,omitempty"`
 	Delay      float64    `json:"delay,omitempty"` // seconds between page loads per tab
 	Jobs       []Job      `json:"jobs"`
+	// OnEvent, optional, hears what the browser does as it does it: kind is
+	// "search" (a shop's search), "page" (a product page, text is its URL),
+	// "price" (a price read from a page) or "note".
+	OnEvent func(kind, text string) `json:"-"`
 }
 
 // Listing is one product page that showed a price.
@@ -145,12 +149,7 @@ func (b *Browser) Lookup(ctx context.Context, req Request, progress func(done, t
 		sc := bufio.NewScanner(stderr)
 		for sc.Scan() {
 			line := sc.Text()
-			if f := strings.Fields(line); len(f) == 3 && f[0] == "progress" {
-				d, _ := strconv.Atoi(f[1])
-				t, _ := strconv.Atoi(f[2])
-				if progress != nil {
-					progress(d, t)
-				}
+			if report(line, req, progress) {
 				continue
 			}
 			errTail = append(errTail, line)
@@ -176,6 +175,28 @@ func (b *Browser) Lookup(ctx context.Context, req Request, progress func(done, t
 		return results, fmt.Errorf("price lookup failed: %v: %s", err, strings.Join(errTail, " | "))
 	}
 	return results, nil
+}
+
+// report handles one stderr line of the helper when it is progress
+// ("progress <done> <total>") or an event ("event {kind, text}"), and says
+// whether it was one; anything else is diagnostics.
+func report(line string, req Request, progress func(done, total int)) bool {
+	if f := strings.Fields(line); len(f) == 3 && f[0] == "progress" {
+		d, _ := strconv.Atoi(f[1])
+		t, _ := strconv.Atoi(f[2])
+		if progress != nil {
+			progress(d, t)
+		}
+		return true
+	}
+	if ev, ok := strings.CutPrefix(line, "event "); ok {
+		var e struct{ Kind, Text string }
+		if json.Unmarshal([]byte(ev), &e) == nil && req.OnEvent != nil {
+			req.OnEvent(e.Kind, e.Text)
+		}
+		return true
+	}
+	return false
 }
 
 func lastLine(s string) string {

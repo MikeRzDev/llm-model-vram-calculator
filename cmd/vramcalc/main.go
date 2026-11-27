@@ -12,6 +12,8 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
+	"text/tabwriter"
 	"time"
 
 	"github.com/mattn/go-isatty"
@@ -53,7 +55,9 @@ type options struct {
 	quoteCountry, quoteCurrency string
 	llm                         quote.LLM
 	llmTimeout                  time.Duration
-	saveLLM                     bool
+	saveLLM, llmModels          bool
+	countries                   bool
+	browserMCP                  string
 	setup                       bool
 	livePrices, browserSetup    bool
 	retailers, buyer, proxy     string
@@ -77,9 +81,9 @@ func main() {
 	fs.StringVar(&o.kvType, "kv-type", "f16", "KV cache type: f16, bf16, f32, q8_0, fp8, q5_1, q5_0, q4_1, q4_0, iq4_nl")
 	fs.IntVar(&o.parallel, "parallel", 1, "concurrent sequences (llama.cpp -np / vLLM max-num-seqs)")
 	fs.IntVar(&o.ubatch, "ubatch", 512, "physical batch size (llama.cpp -ub), affects the compute buffer")
-	fs.Float64Var(&o.vram, "vram", -1, "GPU memory in GiB, the total over all cards (default: auto-detect; 0 = no GPU)")
+	fs.Float64Var(&o.vram, "vram", -1, "memory of each GPU in GiB; with --gpus N the machine has N times this (default: auto-detect; 0 = no GPU)")
 	fs.Float64Var(&o.ram, "ram", -1, "system RAM in GiB (default: auto-detect)")
-	fs.IntVar(&o.gpus, "gpus", 0, "number of GPUs sharing --vram (default: auto-detect; more than 1 means discrete cards)")
+	fs.IntVar(&o.gpus, "gpus", 0, "number of GPUs, each with --vram GiB (default: auto-detect, or 1 when --vram is given; more than 1 means discrete cards)")
 	fs.BoolVar(&o.unified, "unified", false, "treat memory as unified (Apple Silicon); --vram is then the GPU working-set limit")
 	fs.BoolVar(&o.noUnified, "discrete", false, "treat the GPU as discrete even on Apple Silicon")
 	fs.Float64Var(&o.overhead, "gpu-overhead", 0.5, "runtime overhead per discrete GPU in GiB (CUDA context etc.)")
@@ -92,24 +96,26 @@ func main() {
 	fs.StringVar(&o.rev, "rev", "", "revision / branch (default: main, or the one in the URL)")
 	fs.BoolVar(&o.jsonOut, "json", false, "print JSON instead of opening the TUI")
 	fs.BoolVar(&o.plain, "plain", false, "print a plain-text report instead of opening the TUI")
-	fs.StringVar(&o.quoteCountry, "quote", "", "price a complete machine for this config in a country (e.g. Mexico, DE; - = the saved one) with your own model (--llm)")
+	fs.StringVar(&o.quoteCountry, "quote", "", "price a complete machine for this config in a country, by name or ISO code (e.g. Mexico, DE; --countries lists them; - = the saved one) with your own model (--llm)")
+	fs.BoolVar(&o.countries, "countries", false, "list the countries --quote takes, with their ISO codes and currencies, then exit")
+	fs.StringVar(&o.browserMCP, "browser-mcp", "", "internal: serve the Camoufox browser to a headless agent as an MCP server on stdio (vramcalc starts this itself)")
 	fs.StringVar(&o.quoteCurrency, "quote-currency", "", "currency for --quote (default: the country's)")
 	fs.StringVar(&o.llm.Provider, "llm", "", "model backend for --quote: openai or anthropic (a compatible endpoint, --llm-url), or claude, codex, grok (headless CLIs)")
 	fs.StringVar(&o.llm.URL, "llm-url", "", "OpenAI- or Anthropic-compatible endpoint, e.g. http://localhost:8080/v1 (llama-server), http://localhost:11434/v1 (Ollama)")
-	fs.StringVar(&o.llm.Model, "llm-model", "", "model id for --llm (default: the endpoint's first model, or the CLI's default)")
-	fs.StringVar(&o.llm.APIKey, "llm-key", "", "API key for --llm-url (default: $VRAMCALC_LLM_KEY, or --llm-key-env); never saved")
-	fs.StringVar(&o.llm.APIKeyEnv, "llm-key-env", "", "name of an env var holding the API key for --llm-url")
+	fs.StringVar(&o.llm.Model, "llm-model", "", "model id for --llm (default: the endpoint's first model, or the CLI's default; --llm-models lists them)")
+	fs.StringVar(&o.llm.Effort, "llm-effort", "", "reasoning effort for --llm claude or codex, e.g. low, medium, high (default: the CLI's own; --llm-models lists what each model takes)")
+	fs.BoolVar(&o.llmModels, "llm-models", false, "list the models the --llm backend offers, with the reasoning efforts claude and codex take, then exit")
 	fs.DurationVar(&o.llmTimeout, "llm-timeout", 20*time.Minute, "give up on the quote after this long")
 	fs.BoolVar(&o.speed, "speed", false, "print the tokens/s estimate (slowest to very fast reference machines, plus yours)")
 	fs.Float64Var(&o.gpuBW, "gpu-bw", 0, "your GPU memory bandwidth in GB/s for the speed estimate (default: looked up from the GPU name)")
 	fs.Float64Var(&o.ramBW, "ram-bw", 0, "your RAM bandwidth in GB/s for the speed estimate (default: 2-ch DDR5, 90 GB/s)")
-	fs.BoolVar(&o.livePrices, "live-prices", false, "check real prices on retailer sites with the Camoufox browser (needs uv; see --browser-setup)")
+	fs.BoolVar(&o.livePrices, "live-prices", true, "let the model drive the Camoufox browser to read real prices on retailer sites (needs uv; see --browser-setup). --live-prices=false: the model's own web search or knowledge")
 	fs.StringVar(&o.retailers, "retailers", "", "retailers for --live-prices: a preset (consumer, enterprise, all) and/or names, comma-separated (default: by --buyer)")
 	fs.StringVar(&o.buyer, "buyer", "", "who is buying: consumer (default) or enterprise (business-grade, new parts, business resellers)")
 	fs.StringVar(&o.proxy, "proxy", "", "proxy for --live-prices, e.g. http://user:pass@proxy.corp:8080 (to see prices as a buyer in that country)")
 	fs.BoolVar(&o.browserSetup, "browser-setup", false, "install the Camoufox browser used by --live-prices (~2.4 GB, once)")
 	fs.BoolVar(&o.setup, "setup", false, "open the model setup screen (backend, endpoint, model, country for quotes)")
-	fs.BoolVar(&o.saveLLM, "save-llm", false, "save --llm, --llm-url, --llm-model, --llm-key-env, --quote and --quote-currency as defaults")
+	fs.BoolVar(&o.saveLLM, "save-llm", false, "save --llm, --llm-url, --llm-model, --llm-effort, --quote and --quote-currency as defaults")
 	fs.BoolVar(&o.minSpecs, "min-specs", false, "print the minimum hardware (GPU, Apple Silicon, CPU) for this config instead of checking the local machine")
 
 	// Allow flags before and after the URL.
@@ -131,6 +137,20 @@ func main() {
 		url = positional[0]
 	}
 
+	if o.browserMCP != "" {
+		// Started by claude / codex / grok while they write a quote: stdout
+		// is the protocol, so nothing else may print there.
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		defer stop()
+		if err := quote.ServeBrowserMCP(ctx, o.browserMCP, os.Stdin, os.Stdout); err != nil {
+			fail(err)
+		}
+		return
+	}
+	if o.countries {
+		listCountries(o.jsonOut)
+		return
+	}
 	settings, err := buildSettings(o)
 	if err != nil {
 		fail(err)
@@ -147,6 +167,12 @@ func main() {
 		return
 	}
 	o.qs = qs
+	if o.llmModels {
+		if err := listModels(qs.LLM, o.jsonOut); err != nil {
+			fail(err)
+		}
+		return
+	}
 	if o.saveLLM {
 		if qs.LLM, err = qs.LLM.Resolve(); err != nil {
 			fail(err)
@@ -161,6 +187,9 @@ func main() {
 		}
 	}
 	o.llm, o.quoteCountry, o.quoteCurrency = qs.LLM, flagOr(fs, "quote", o.quoteCountry, ""), qs.Currency
+	if o.quoteCountry != "" && o.quoteCountry != "-" {
+		o.quoteCountry = qs.Country // the flag's country, by its name
+	}
 	o.savedTimeout, o.timeoutSet = qs.TimeoutMin, flagOr(fs, "llm-timeout", "set", "") != ""
 	if o.quoteCountry == "-" {
 		if o.quoteCountry = qs.Country; o.quoteCountry == "" {
@@ -208,18 +237,21 @@ func quoteSettings(fs *flag.FlagSet, o options) (quote.Settings, error) {
 	if set["llm-model"] {
 		qs.LLM.Model = o.llm.Model
 	}
-	if set["llm-key-env"] {
-		qs.LLM.APIKeyEnv = o.llm.APIKeyEnv
+	if set["llm-effort"] {
+		qs.LLM.Effort = o.llm.Effort
 	}
-	qs.LLM.APIKey = o.llm.APIKey
 	if set["quote"] && o.quoteCountry != "-" {
 		qs.Country = o.quoteCountry
+	}
+	// A code or another spelling becomes the country's name (MX, méxico -> Mexico).
+	if c, ok := quote.FindCountry(qs.Country); ok {
+		qs.Country = c.Name
 	}
 	if set["quote-currency"] {
 		qs.Currency = o.quoteCurrency
 	}
 	if set["live-prices"] {
-		qs.LivePrices.Enabled = o.livePrices
+		qs.LivePrices.Off = !o.livePrices
 	}
 	if set["retailers"] {
 		qs.LivePrices.Retailers = browse.SplitList(o.retailers)
@@ -310,20 +342,29 @@ func buildSettings(o options) (calc.Settings, error) {
 			h.VRAM = hw.MetalBudget(h.RAM)
 		}
 	}
-	if o.vram >= 0 {
-		h.VRAM = int64(o.vram * hw.GB)
+	// --vram is the memory of one GPU and --gpus how many there are. Given
+	// alone, --vram describes a single card (whatever this machine has) and
+	// --gpus more or fewer of the detected card.
+	if o.vram >= 0 || o.gpus > 0 {
 		manual = true
-		if h.VRAM > 0 && h.GPUs == 0 {
-			h.GPUs = 1
+		per, n := h.PerGPU(), max(h.GPUs, 1)
+		if o.vram >= 0 {
+			per, n = int64(o.vram*hw.GB), 1
 		}
-		if h.VRAM == 0 {
-			h.GPUs = 0
+		if o.gpus > 0 {
+			n = o.gpus
+		}
+		switch {
+		case h.Unified && per > 0:
+			h.VRAM = per // one pool: the GPU's working-set limit
+		case per > 0:
+			h.SetGPUs(n, per)
+		case o.vram == 0:
+			h.SetGPUs(0, 0)
 			h.Unified = false
+		default:
+			return calc.Settings{}, errors.New("--gpus needs --vram (the memory of each GPU in GiB): no GPU was detected here")
 		}
-	}
-	if o.gpus > 0 {
-		h.GPUs = o.gpus
-		manual = true
 	}
 	if manual {
 		h.Source = "manual"
@@ -503,6 +544,17 @@ func runQuote(ctx context.Context, o options, r calc.Result, disk int64) error {
 	if err != nil {
 		return err
 	}
+	if llm.Effort != "" {
+		// A CLI that cannot list its models (an older build) checks the effort itself.
+		lctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		ms, lerr := quote.CLIModels(lctx, llm.Provider)
+		cancel()
+		if lerr == nil {
+			if err := quote.CheckEffort(ms, llm); err != nil {
+				return err
+			}
+		}
+	}
 	if !o.jsonOut {
 		report.MinSpecs(os.Stdout, r)
 		fmt.Println()
@@ -522,8 +574,43 @@ func runQuote(ctx context.Context, o options, r calc.Result, disk int64) error {
 	if err != nil {
 		return err
 	}
+	// Say what is going on while it runs: each stage, each search and page,
+	// and a line now and then when the model is only thinking.
+	var mu sync.Mutex
+	start, lastLine := time.Now(), time.Now()
+	say := func(s string) {
+		mu.Lock()
+		defer mu.Unlock()
+		fmt.Fprintln(os.Stderr, s)
+		lastLine = time.Now()
+	}
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		t := time.NewTicker(5 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-t.C:
+				mu.Lock()
+				quiet := time.Since(lastLine)
+				mu.Unlock()
+				if quiet >= 20*time.Second {
+					el := int(time.Since(start).Seconds())
+					say(fmt.Sprintf("  … still working, %d:%02d elapsed", el/60, el%60))
+				}
+			}
+		}
+	}()
 	q, err := quote.Run(ctx, be, quote.Request{Result: r, DiskBytes: disk, Country: o.quoteCountry, Currency: o.quoteCurrency,
-		Buyer: o.qs.Buyer, Live: live, Progress: func(s string) { fmt.Fprintln(os.Stderr, s) }})
+		Buyer: o.qs.Buyer, Live: live, Progress: say,
+		Activity: func(a quote.Activity) {
+			if a.Kind != "status" {
+				say("  " + a.String())
+			}
+		}})
 	if err != nil {
 		return err
 	}
@@ -533,6 +620,90 @@ func runQuote(ctx context.Context, o options, r calc.Result, disk int64) error {
 		return enc.Encode(map[string]any{"repo": r.Repo, "variant": r.Variant, "settings": r.Settings, "min_specs": r.MinSpec, "quote": q})
 	}
 	q.Write(os.Stdout)
+	return nil
+}
+
+// listCountries prints the countries a machine can be quoted for.
+func listCountries(asJSON bool) {
+	if asJSON {
+		type row struct {
+			Code     string `json:"code"`
+			Name     string `json:"name"`
+			Currency string `json:"currency"`
+		}
+		var rows []row
+		for _, c := range quote.Countries {
+			rows = append(rows, row(c))
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		enc.Encode(rows)
+		return
+	}
+	tw := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "Code\tCountry\tCurrency\t")
+	for _, c := range quote.Countries {
+		fmt.Fprintf(tw, "%s\t%s\t%s\t\n", c.Code, c.Name, c.Currency)
+	}
+	tw.Flush()
+	fmt.Println("\n--quote takes the code or the name, e.g. --quote MX or --quote Mexico.")
+}
+
+// listModels prints what the configured backend offers, so --llm-model and
+// --llm-effort need no guessing.
+func listModels(llm quote.LLM, asJSON bool) error {
+	if llm.Provider == "" && llm.URL == "" {
+		return errors.New("--llm-models needs a backend, e.g. --llm claude --llm-models, --llm codex --llm-models, --llm-url http://localhost:8080/v1 --llm-models")
+	}
+	llm, err := llm.Resolve()
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	ms, err := quote.Models(ctx, llm)
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(map[string]any{"backend": llm.Provider, "models": ms})
+	}
+	if len(ms) == 0 {
+		fmt.Printf("%s lists no models (single-model servers accept any name).\n", llm.Provider)
+		return nil
+	}
+	fmt.Printf("Models offered by %s:\n\n", llm.Provider)
+	tw := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
+	efforts := false
+	for _, m := range ms {
+		efforts = efforts || len(m.Efforts) > 0
+	}
+	if efforts {
+		fmt.Fprintln(tw, "  --llm-model\tName\t--llm-effort\t")
+	}
+	for _, m := range ms {
+		if !efforts {
+			fmt.Fprintf(tw, "  %s\t\n", m.ID)
+			continue
+		}
+		name := m.Name
+		if m.Resolved != "" {
+			name += " (" + m.Resolved + ")"
+		}
+		eff := strings.Join(m.Efforts, ", ")
+		if eff == "" {
+			eff = "-"
+		}
+		fmt.Fprintf(tw, "  %s\t%s\t%s\t\n", m.ID, name, eff)
+	}
+	tw.Flush()
+	if efforts {
+		fmt.Println("\nLeave either flag out to use the CLI's own default. --save-llm keeps your choice.")
+	}
 	return nil
 }
 
@@ -569,17 +740,21 @@ func ensureBrowser(ctx context.Context, qs quote.Settings) (*quote.Live, error) 
 	interactive := isatty.IsTerminal(os.Stdin.Fd()) && isatty.IsTerminal(os.Stderr.Fd())
 	noUV := browse.IsNoUV(err)
 	what := "the Camoufox browser (~2.4 GB, once)"
+	hint, runnable := "vramcalc --browser-setup", true
 	if noUV {
-		cmd, runnable := browse.UVInstallHint()
-		if !runnable {
-			return nil, fmt.Errorf("live prices need uv to run Camoufox: install it with %s, then run vramcalc --browser-setup (or drop --live-prices)", cmd)
+		var cmd string
+		if cmd, runnable = browse.UVInstallHint(); !runnable {
+			hint = cmd + ", then vramcalc --browser-setup"
 		}
 		what = "uv (brew install uv) and " + what
 	}
-	if !interactive {
-		return nil, fmt.Errorf("%v\n  run vramcalc --browser-setup once, or quote without --live-prices", err)
+	if !interactive || !runnable {
+		// Nobody to ask, or nothing this program can install: quote without
+		// the browser and say so.
+		fmt.Fprintf(os.Stderr, "The browser the model drives is not installed (%v): quoting with the model's own estimates.\nFor prices read from the shops, run once: %s\n", err, hint)
+		return nil, nil
 	}
-	fmt.Fprintf(os.Stderr, "Live prices need %s, which is not installed.\nInstall now? [y] install  [n] quote with model estimates  [q] quit: ", what)
+	fmt.Fprintf(os.Stderr, "The model drives a real browser to read prices. It needs %s, which is not installed.\nInstall now? [y] install  [n] quote with model estimates  [q] quit: ", what)
 	var ans string
 	fmt.Fscanln(os.Stdin, &ans)
 	switch strings.ToLower(strings.TrimSpace(ans)) {
