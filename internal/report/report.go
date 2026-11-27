@@ -4,6 +4,7 @@ package report
 import (
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -202,4 +203,208 @@ func Summary(w io.Writer, rs []calc.Result) {
 	}
 	tw.Flush()
 	fmt.Fprintln(w, "\nUse --quant <name> for the full breakdown of one variant.")
+}
+
+// ceilGiB formats a requirement rounded up to a whole GiB (or 0.5 GiB below 4).
+func ceilGiB(b int64) string {
+	if b <= 0 {
+		return "0"
+	}
+	g := float64(b) / hw.GB
+	if g < 4 {
+		return fmt.Sprintf("%.1f GiB", math.Ceil(g*2)/2)
+	}
+	return fmt.Sprintf("%.0f GiB", math.Ceil(g))
+}
+
+// GPUOptionLine lists example GPU setups that run fully on GPU.
+func GPUOptionLine(ms calc.MinSpec) string {
+	var parts []string
+	for _, o := range ms.DisplayOptions() {
+		parts = append(parts, fmt.Sprintf("%d× %s", o.Count, o.Card))
+	}
+	if len(parts) == 0 {
+		return fmt.Sprintf("no single node of up to %d common GPUs", calc.MaxGPUs)
+	}
+	return strings.Join(parts, " · ")
+}
+
+// MinSpecLines describes the minimum hardware, one tier per line.
+func MinSpecLines(ms calc.MinSpec) [][2]string {
+	var out [][2]string
+	if ms.FullGPU.VRAM > 0 {
+		out = append(out, [2]string{"Full GPU", fmt.Sprintf("≥ %s VRAM + %s RAM", ceilGiB(ms.FullGPU.VRAM), ceilGiB(ms.FullGPU.RAM))})
+		out = append(out, [2]string{"", "e.g. " + GPUOptionLine(ms)})
+	}
+	if t := ms.ExpertOffload; t != nil {
+		out = append(out, [2]string{"GPU + RAM (MoE)", fmt.Sprintf("≥ %s VRAM + %s RAM  (experts in RAM, --n-cpu-moe)", ceilGiB(t.VRAM), ceilGiB(t.RAM))})
+	}
+	if u := ms.Unified; u.RAM > 0 {
+		line := fmt.Sprintf("≥ %s unified memory", ceilGiB(u.RAM))
+		if u.Mac > 0 {
+			line += fmt.Sprintf(" (a %d GB Mac)", u.Mac)
+		} else {
+			line += " (larger than any Mac)"
+		}
+		if u.RAMRaisedLimit > 0 {
+			line += fmt.Sprintf("; %s if you raise iogpu.wired_limit_mb", ceilGiB(u.RAMRaisedLimit))
+		}
+		out = append(out, [2]string{"Apple Silicon", line})
+	}
+	out = append(out, [2]string{"CPU only", fmt.Sprintf("≥ %s RAM (slow)", ceilGiB(ms.CPURAM))})
+	return out
+}
+
+// MinSpecs writes the minimum hardware for one result.
+func MinSpecs(w io.Writer, r calc.Result) {
+	fmt.Fprintf(w, "Model:    %s  [%s, %s]\n", r.Repo, r.Variant, r.Format)
+	if r.Quant != "" {
+		fmt.Fprintf(w, "What-if:  re-quantized to %s\n", r.Quant)
+	}
+	fmt.Fprintf(w, "Arch:     %s\n", ArchLine(r.Arch))
+	fmt.Fprintf(w, "Settings: context %s × %d seq, KV cache %s\n", Tokens(r.Settings.Context), r.Settings.Parallel, r.Settings.KVType)
+	fmt.Fprintf(w, "Needs:    %s weights + %s KV cache + %s compute = %s\n\n",
+		Bytes(r.WeightBytes+r.MMProjBytes+r.DraftBytes), Bytes(r.KV.TotalBytes), Bytes(r.Compute), Bytes(r.Total))
+	fmt.Fprintln(w, "Minimum hardware:")
+	tw := tabwriter.NewWriter(w, 2, 4, 2, ' ', 0)
+	for _, l := range MinSpecLines(r.MinSpec) {
+		fmt.Fprintf(tw, "  %s\t%s\n", l[0], l[1])
+	}
+	tw.Flush()
+	fmt.Fprintf(w, "\nRAM figures leave %.0f%% for the OS. Multi-GPU setups assume the model splits evenly across cards.\n", planner.OSReserve*100)
+	for _, n := range r.Notes {
+		fmt.Fprintf(w, "Note: %s\n", n)
+	}
+}
+
+// MinSummary writes one row of minimum hardware per result.
+func MinSummary(w io.Writer, rs []calc.Result) {
+	if len(rs) == 0 {
+		return
+	}
+	r0 := rs[0]
+	fmt.Fprintf(w, "Model:    %s\nArch:     %s\nSettings: context %s × %d seq, KV cache %s\n\n",
+		r0.Repo, ArchLine(r0.Arch), Tokens(r0.Settings.Context), r0.Settings.Parallel, r0.Settings.KVType)
+	moe := false
+	for _, r := range rs {
+		moe = moe || r.MinSpec.ExpertOffload != nil
+	}
+	tw := tabwriter.NewWriter(w, 2, 4, 2, ' ', tabwriter.AlignRight)
+	head := "Variant\tTotal\tFull GPU: VRAM\t+ RAM\tSmallest GPU setup\t"
+	if moe {
+		head += "MoE offload: VRAM\t+ RAM\t"
+	}
+	head += "Mac\tCPU-only RAM\t"
+	fmt.Fprintln(tw, head)
+	for _, r := range rs {
+		ms := r.MinSpec
+		setup := "-"
+		if opts := ms.DisplayOptions(); len(opts) > 0 {
+			setup = fmt.Sprintf("%d× %.0f GB", opts[0].Count, float64(opts[0].PerGPU)/hw.GB)
+		}
+		row := fmt.Sprintf("%s\t%s\t%s\t%s\t%s\t", r.Variant, Bytes(r.Total), ceilGiB(ms.FullGPU.VRAM), ceilGiB(ms.FullGPU.RAM), setup)
+		if moe {
+			if t := ms.ExpertOffload; t != nil {
+				row += fmt.Sprintf("%s\t%s\t", ceilGiB(t.VRAM), ceilGiB(t.RAM))
+			} else {
+				row += "-\t-\t"
+			}
+		}
+		mac := "-"
+		if ms.Unified.Mac > 0 {
+			mac = fmt.Sprintf("%d GB", ms.Unified.Mac)
+		}
+		row += fmt.Sprintf("%s\t%s\t", mac, ceilGiB(ms.CPURAM))
+		fmt.Fprintln(tw, row)
+	}
+	tw.Flush()
+	fmt.Fprintln(w, "\nUse --quant <name> --min-specs for the GPU options of one variant.")
+}
+
+// TPS formats a tokens/s figure.
+func TPS(v float64) string {
+	switch {
+	case v <= 0:
+		return "-"
+	case v < 10:
+		return fmt.Sprintf("%.1f", v)
+	}
+	return fmt.Sprintf("%.0f", v)
+}
+
+// SpeedLines are the rows of the speed table: tier, machine, placement,
+// generation (empty → full context), prompt.
+func SpeedLines(r calc.Result) [][5]string {
+	var out [][5]string
+	for _, s := range r.Speed {
+		gen, pp := "-", "-"
+		if s.Fits {
+			gen = TPS(s.GenEmpty) + " → " + TPS(s.GenFull)
+			pp = TPS(s.Prompt)
+		}
+		out = append(out, [5]string{s.Tier, s.Machine, s.Placement, gen, pp})
+	}
+	return out
+}
+
+// SpeedNote explains the estimate and any assumptions about this machine.
+func SpeedNote(r calc.Result) []string {
+	n := []string{
+		"tokens/s for one sequence: generation at an empty → full context, prompt processing at -ub " + strconv.Itoa(max(r.Settings.UBatch, 1)) + ".",
+		"Estimate from memory bandwidth (generation) and compute + PCIe (prompts), about ±30%; reference machines assume enough RAM.",
+	}
+	if r.Settings.Parallel > 1 {
+		n = append(n, fmt.Sprintf("With %d parallel sequences, total throughput is higher (up to ~%d× while bandwidth bound).", r.Settings.Parallel, r.Settings.Parallel))
+	}
+	for _, s := range r.Speed {
+		if s.Tier == "yours" && s.Assumed != "" {
+			n = append(n, "Your machine assumes "+s.Assumed+"; set your real bandwidth (--gpu-bw / --ram-bw in GB/s, or the bandwidth rows in the TUI).")
+		}
+	}
+	return n
+}
+
+// SpeedTable writes the speed estimate for one result.
+func SpeedTable(w io.Writer, r calc.Result) {
+	fmt.Fprintf(w, "Model:    %s  [%s, %s]\n", r.Repo, r.Variant, r.Format)
+	fmt.Fprintf(w, "Settings: context %s × %d seq, KV cache %s\n\n", Tokens(r.Settings.Context), r.Settings.Parallel, r.Settings.KVType)
+	tw := tabwriter.NewWriter(w, 2, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "  Tier\tMachine\tPlacement\tGenerate tok/s\tPrompt tok/s")
+	for _, l := range SpeedLines(r) {
+		fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\n", l[0], l[1], l[2], l[3], l[4])
+	}
+	tw.Flush()
+	fmt.Fprintln(w)
+	for _, n := range SpeedNote(r) {
+		fmt.Fprintln(w, n)
+	}
+}
+
+// SpeedSummary writes generation speed per variant and tier.
+func SpeedSummary(w io.Writer, rs []calc.Result) {
+	if len(rs) == 0 {
+		return
+	}
+	r0 := rs[0]
+	fmt.Fprintf(w, "Model:    %s\nSettings: context %s × %d seq, KV cache %s\n\nGeneration tok/s at an empty context:\n\n",
+		r0.Repo, Tokens(r0.Settings.Context), r0.Settings.Parallel, r0.Settings.KVType)
+	tw := tabwriter.NewWriter(w, 2, 4, 2, ' ', tabwriter.AlignRight)
+	head := "Variant\tTotal\t"
+	for _, s := range r0.Speed {
+		head += s.Tier + "\t"
+	}
+	fmt.Fprintln(tw, head)
+	for _, r := range rs {
+		row := r.Variant + "\t" + Bytes(r.Total) + "\t"
+		for _, s := range r.Speed {
+			v := "-"
+			if s.Fits {
+				v = TPS(s.GenEmpty)
+			}
+			row += v + "\t"
+		}
+		fmt.Fprintln(tw, row)
+	}
+	tw.Flush()
+	fmt.Fprintln(w, "\nUse --quant <name> --speed for placements, full-context and prompt speeds.")
 }

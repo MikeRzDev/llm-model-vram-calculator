@@ -48,6 +48,9 @@ type Plan struct {
 	NCPUMoE  int      `json:"n_cpu_moe"`    // layers whose experts stay in RAM
 	ShortBy  int64    `json:"short_by,omitempty"`
 	Hints    []string `json:"hints,omitempty"`
+	// Moved to VRAM because RAM cannot hold them (llama.cpp -ot ...=CUDA0).
+	LookupOnGPU bool `json:"lookup_on_gpu,omitempty"`
+	EmbedOnGPU  bool `json:"embeddings_on_gpu,omitempty"`
 }
 
 // Request is the input to Place.
@@ -322,6 +325,7 @@ func placeDiscrete(pl *Plan, r Request, p parts, draftVision, overhead int64) {
 			pl.Verdict = FitsOffload
 			pl.Summary = fmt.Sprintf("Attention + %d/%d expert layers on GPU; experts of %d layers in RAM.", onGPU, len(p.layerExperts), pl.NCPUMoE)
 		}
+		spillToGPU(pl, p, budget, overhead*gpus, ramBudget)
 		finishRAM(pl, ramBudget)
 		return
 	}
@@ -381,7 +385,47 @@ func placeDiscrete(pl *Plan, r Request, p parts, draftVision, overhead int64) {
 	if hasMoE && budget > 0 && pl.Verdict == FitsOffload {
 		pl.Hints = append(pl.Hints, "attention/dense weights + KV alone exceed VRAM; reduce context or use a smaller quant")
 	}
+	spillToGPU(pl, p, budget, overhead*gpus, ramBudget)
 	finishRAM(pl, ramBudget)
+}
+
+// spillToGPU moves the RAM-side lookup tables, then the token embeddings,
+// into free VRAM when system RAM cannot hold them. By default they stay in
+// RAM (llama.cpp keeps them on the CPU: they are read a few rows per token,
+// and VRAM is better spent on layers and context), but a GPU with room
+// beats a model that does not fit.
+func spillToGPU(pl *Plan, p parts, budget, overheadAll, ramBudget int64) {
+	if pl.Unified || pl.RAMCap <= 0 || pl.RAMUsed <= ramBudget {
+		return
+	}
+	free := budget - (pl.VRAMUsed - overheadAll)
+	move := func(name string, b int64, flag *bool) {
+		if b == 0 || pl.RAMUsed <= ramBudget || b > free {
+			return
+		}
+		for i := range pl.Items {
+			if pl.Items[i].Name == name {
+				pl.Items[i].GPU, pl.Items[i].CPU = pl.Items[i].GPU+b, pl.Items[i].CPU-b
+			}
+		}
+		pl.VRAMUsed += b
+		pl.RAMUsed -= b
+		free -= b
+		*flag = true
+	}
+	move("Lookup tables (engram/PLE)", p.lookup, &pl.LookupOnGPU)
+	move("Token embeddings", p.embed, &pl.EmbedOnGPU)
+	if pl.LookupOnGPU || pl.EmbedOnGPU {
+		what := "lookup tables"
+		switch {
+		case pl.LookupOnGPU && pl.EmbedOnGPU:
+			what = "lookup tables and token embeddings"
+		case pl.EmbedOnGPU:
+			what = "token embeddings"
+		}
+		pl.Summary = strings.TrimSuffix(pl.Summary, ".") + "; " + what + " moved to VRAM because RAM is too small for them."
+		pl.Summary = strings.Replace(pl.Summary, " (embeddings / lookup tables stay in RAM)", "", 1)
+	}
 }
 
 // when returns v if cond holds, else 0.

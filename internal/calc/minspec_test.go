@@ -1,0 +1,131 @@
+package calc
+
+import (
+	"testing"
+
+	"vramcalc/internal/estimate"
+	"vramcalc/internal/hw"
+	"vramcalc/internal/model"
+	"vramcalc/internal/planner"
+	"vramcalc/internal/source"
+)
+
+const G = hw.GB
+
+func synth(n int, dense, experts, embed, output int64) *model.Weights {
+	w := &model.Weights{Exact: true}
+	for i := 0; i < n; i++ {
+		w.Layers = append(w.Layers, model.LayerStat{Dense: model.Stat{Bytes: dense}, Experts: model.Stat{Bytes: experts}})
+	}
+	w.Groups[model.GroupDense].Bytes = dense * int64(n)
+	w.Groups[model.GroupExperts].Bytes = experts * int64(n)
+	w.Groups[model.GroupEmbed].Bytes = embed
+	w.Groups[model.GroupOutput].Bytes = output
+	return w
+}
+
+func synthKV(n int, perLayer int64) estimate.KV {
+	k := estimate.KV{PerLayer: make([]int64, n)}
+	for i := range k.PerLayer {
+		k.PerLayer[i] = perLayer
+		k.TotalBytes += perLayer
+	}
+	return k
+}
+
+func planAt(in Input, s Settings, w *model.Weights, kv estimate.KV, compute int64, h hw.Hardware) planner.Plan {
+	s.HW = h
+	return place(in, s, w, kv, compute)
+}
+
+func TestMinSpecsDense(t *testing.T) {
+	w := synth(32, G/4, 0, G/2, G/2) // 8 GiB layers + 0.5 embed + 0.5 output
+	kv := synthKV(32, G/32)          // 1 GiB
+	compute := int64(G / 4)
+	in := Input{Variant: &source.Variant{Weights: w}}
+	s := Settings{GPUOverhead: G / 2}
+	ms := minSpecs(in, s, w, kv, compute)
+
+	// Everything except the embeddings, plus overhead, on one GPU.
+	want := int64(8*G + G/2 + G + G/4 + G/2)
+	if ms.FullGPU.VRAM != want {
+		t.Errorf("full GPU VRAM = %.3f GiB, want %.3f", float64(ms.FullGPU.VRAM)/G, float64(want)/G)
+	}
+	if p := planAt(in, s, w, kv, compute, hw.Hardware{VRAM: ms.FullGPU.VRAM - mib, GPUs: 1}); p.Verdict == planner.FitsGPU {
+		t.Errorf("1 MiB less still fits fully on GPU: not minimal")
+	}
+	if ms.FullGPU.RAM < G/2 || ms.FullGPU.RAM > G {
+		t.Errorf("full GPU RAM = %d, want embeddings / (1 - reserve)", ms.FullGPU.RAM)
+	}
+	if ms.ExpertOffload != nil {
+		t.Errorf("dense model got an expert-offload tier")
+	}
+	total := w.Total().Bytes + kv.TotalBytes + compute
+	if ms.CPURAM < total || ms.CPURAM > int64(float64(total)/(1-planner.OSReserve))+mib {
+		t.Errorf("CPU RAM = %d for total %d", ms.CPURAM, total)
+	}
+	// 10.25 GiB: smallest single card is 12 GB, and 2× 8 GB also works.
+	opts := ms.DisplayOptions()
+	if len(opts) == 0 || opts[0].Count != 1 || opts[0].PerGPU != 12*G {
+		t.Fatalf("display options = %+v", opts)
+	}
+	if len(opts) < 2 || opts[1].PerGPU != 8*G || opts[1].Count != 2 {
+		t.Errorf("multi-GPU option = %+v", opts)
+	}
+	// Apple: 9.75 GiB working set (no per-GPU overhead) <= 2/3 of 16 GB.
+	if ms.Unified.Mac != 16 {
+		t.Errorf("smallest Mac = %d GB, want 16", ms.Unified.Mac)
+	}
+	if p := planAt(in, s, w, kv, compute, hw.Hardware{Unified: true, GPUs: 1, RAM: ms.Unified.RAM, VRAM: hw.MetalBudget(ms.Unified.RAM)}); p.Verdict != planner.FitsGPU {
+		t.Errorf("unified minimum does not fit: %s", p.Summary)
+	}
+	if ms.Unified.RAMRaisedLimit == 0 || ms.Unified.RAMRaisedLimit >= ms.Unified.RAM {
+		t.Errorf("raised-limit RAM = %d, unified RAM = %d", ms.Unified.RAMRaisedLimit, ms.Unified.RAM)
+	}
+}
+
+func TestMinSpecsMoE(t *testing.T) {
+	w := synth(40, G/8, 2*G, G/2, G/2) // 5 GiB dense, 80 GiB experts
+	kv := synthKV(40, G/40)
+	compute := int64(G / 2)
+	in := Input{Variant: &source.Variant{Weights: w}}
+	s := Settings{GPUOverhead: G / 2}
+	ms := minSpecs(in, s, w, kv, compute)
+
+	off := ms.ExpertOffload
+	if off == nil {
+		t.Fatal("no expert-offload tier for a MoE model")
+	}
+	// Dense layers + output + KV + compute + overhead.
+	want := int64(5*G + G/2 + G + G/2 + G/2)
+	if off.VRAM != want {
+		t.Errorf("offload VRAM = %.3f GiB, want %.3f", float64(off.VRAM)/G, float64(want)/G)
+	}
+	if off.RAM < 80*G+G/2 {
+		t.Errorf("offload RAM %d does not hold the experts", off.RAM)
+	}
+	p := planAt(in, s, w, kv, compute, hw.Hardware{VRAM: off.VRAM, GPUs: 1})
+	if p.NCPUMoE != 40 || p.NGL != 40 {
+		t.Errorf("at offload VRAM: ngl %d, n-cpu-moe %d", p.NGL, p.NCPUMoE)
+	}
+	if ms.FullGPU.VRAM <= off.VRAM {
+		t.Errorf("full GPU %d <= offload %d", ms.FullGPU.VRAM, off.VRAM)
+	}
+	// ~87.5 GiB needs a 96 GB card, or 2× 48 GB.
+	opts := ms.DisplayOptions()
+	if len(opts) < 2 || opts[0].PerGPU != 96*G || opts[1].PerGPU != 80*G || opts[1].Count != 2 {
+		t.Errorf("display options = %+v", opts)
+	}
+}
+
+func TestSearchMin(t *testing.T) {
+	if got := searchMin(10*G, func(b int64) bool { return b >= 3*G+1 }); got != 3*G+mib {
+		t.Errorf("searchMin = %d", got)
+	}
+	if got := searchMin(G, func(int64) bool { return false }); got != 0 {
+		t.Errorf("never true: %d", got)
+	}
+	if got := searchMin(G, func(int64) bool { return true }); got != mib {
+		t.Errorf("always true: %d", got)
+	}
+}

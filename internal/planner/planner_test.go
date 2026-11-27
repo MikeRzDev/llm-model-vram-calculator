@@ -119,3 +119,31 @@ func TestUnified(t *testing.T) {
 		t.Fatalf("verdict %v", p.Verdict)
 	}
 }
+
+func TestLookupTablesSpillToGPU(t *testing.T) {
+	// 40 layers: 7 GiB dense, 270 GiB experts, 189 GiB engram tables.
+	w := moe(40, 7*G/40, 270*G/40, G, 189*G, G)
+	req := Request{W: w, KV: kv(40, 3*G/40), Compute: G / 2, GPUOverhead: G / 2}
+
+	// Small RAM, huge GPU: the tables must go to VRAM.
+	req.HW = hw.Hardware{VRAM: 768 * G, GPUs: 1, RAM: 64 * G}
+	p := Place(req)
+	if p.Verdict != FitsGPU || !p.LookupOnGPU || p.RAMUsed > 2*G {
+		t.Fatalf("768 GiB VRAM / 64 GiB RAM: verdict %v lookupOnGPU %v RAM %d: %s", p.Verdict, p.LookupOnGPU, p.RAMUsed/G, p.Summary)
+	}
+	if p.VRAMUsed > p.VRAMCap {
+		t.Errorf("over VRAM: %d > %d", p.VRAMUsed, p.VRAMCap)
+	}
+
+	// Enough RAM: the tables stay in RAM (llama.cpp's default).
+	req.HW.RAM = 256 * G
+	if p := Place(req); p.LookupOnGPU || p.Verdict != FitsGPU {
+		t.Errorf("256 GiB RAM: lookupOnGPU %v verdict %v", p.LookupOnGPU, p.Verdict)
+	}
+
+	// Neither fits: still does not fit (the mmap hint applies).
+	req.HW = hw.Hardware{VRAM: 320 * G, GPUs: 1, RAM: 64 * G}
+	if p := Place(req); p.LookupOnGPU || p.Verdict != DoesNotFit {
+		t.Errorf("320 GiB VRAM: lookupOnGPU %v verdict %v", p.LookupOnGPU, p.Verdict)
+	}
+}

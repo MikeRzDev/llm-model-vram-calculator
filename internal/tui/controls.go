@@ -23,6 +23,8 @@ type control struct {
 	step      func(dir int) tea.Cmd // nil: not steppable
 	set       func(s string) error  // nil: not editable
 	editValue string
+	action    func() tea.Cmd // runs on enter (buttons)
+	secret    bool           // mask the edit box
 }
 
 var (
@@ -305,6 +307,35 @@ func (m *appModel) controls() []control {
 				return nil
 			}})
 	}
+	// Bandwidth for the speed estimate (only while the speed panel shows).
+	if m.showSpeed {
+		mc, _ := calc.YourMachine(s.HW, s.GPUBW, s.RAMBW)
+		bw := func(label string, dst *float64, auto float64) {
+			val := fmt.Sprintf("auto (%.0f GB/s)", auto)
+			if *dst > 0 {
+				val = fmt.Sprintf("%.0f GB/s", *dst)
+			}
+			cs = append(cs, control{label: label, value: val, hint: "e to set, 0 = auto",
+				set: func(x string) error {
+					f, err := strconv.ParseFloat(strings.TrimSpace(strings.TrimSuffix(strings.ToLower(x), "gb/s")), 64)
+					if err != nil || f < 0 {
+						return fmt.Errorf("invalid bandwidth %q (GB/s)", x)
+					}
+					*dst = f
+					return nil
+				}, editValue: strconv.FormatFloat(*dst, 'f', -1, 64)})
+		}
+		switch {
+		case s.HW.Unified:
+			bw("Memory bandwidth", &s.GPUBW, mc.RAMBW)
+		case s.HW.VRAM > 0:
+			bw("GPU bandwidth", &s.GPUBW, mc.GPUBW)
+			bw("RAM bandwidth", &s.RAMBW, mc.RAMBW)
+		default:
+			bw("RAM bandwidth", &s.RAMBW, mc.RAMBW)
+		}
+	}
+
 	extra("Vision projector", source.ExtraMMProj, &m.mmproj, "off")
 	extra("Draft model", source.ExtraDraft, &m.draft, "off")
 	if v.Weights != nil && v.Weights.Groups[model.GroupLookup].Bytes > 0 {

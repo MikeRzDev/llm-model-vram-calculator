@@ -27,6 +27,8 @@ type Settings struct {
 	LookupAlt   *source.Extra         // replace the variant's lookup tables with this file
 	HW          hw.Hardware
 	GPUOverhead int64
+	GPUBW       float64 // GB/s override for the speed estimate (0 = look up)
+	RAMBW       float64 // GB/s override for the speed estimate (0 = look up)
 }
 
 // Input is a loaded model variant.
@@ -60,6 +62,8 @@ type Result struct {
 	MaxCtxGPU   int                   `json:"max_context_on_gpu"`
 	MaxCtxAny   int                   `json:"max_context_that_fits"`
 	Command     string                `json:"suggested_command"`
+	MinSpec     MinSpec               `json:"min_specs"`
+	Speed       []SpeedRow            `json:"speed_estimate"`
 	Notes       []string              `json:"notes,omitempty"`
 }
 
@@ -68,6 +72,7 @@ type SettingsOut struct {
 	Context  int         `json:"context"`
 	Parallel int         `json:"parallel"`
 	KVType   string      `json:"kv_type"`
+	UBatch   int         `json:"ubatch"`
 	Hardware hw.Hardware `json:"hardware"`
 }
 
@@ -122,7 +127,7 @@ func Run(in Input, s Settings) Result {
 		Arch:     a,
 		Weights:  w,
 		Groups:   map[string]model.Stat{},
-		Settings: SettingsOut{Context: s.Context, Parallel: s.Parallel, KVType: s.KVType.Name, Hardware: s.HW},
+		Settings: SettingsOut{Context: s.Context, Parallel: s.Parallel, KVType: s.KVType.Name, UBatch: s.opts().UBatch, Hardware: s.HW},
 	}
 	if s.Quant != nil && in.Variant.Format != source.FormatGGUF {
 		res.Quant = s.Quant.Name
@@ -142,6 +147,8 @@ func Run(in Input, s Settings) Result {
 	res.Plan = place(in, s, w, res.KV, res.Compute)
 	res.MaxCtxGPU, res.MaxCtxAny = maxContexts(in, s, w)
 	res.Command = command(in, s, res)
+	res.MinSpec = minSpecs(in, s, w, res.KV, res.Compute)
+	res.Speed = speedLadder(newSpeedInputs(in, s, w, res.KV, res.Compute), res.Plan, s.HW)
 	if !w.Exact {
 		res.Notes = append(res.Notes, "weights split by group is unknown for this format; all counted as dense")
 	}
@@ -225,6 +232,17 @@ func command(in Input, s Settings, r Result) string {
 		}
 		if s.KVType.Name != "f16" {
 			fmt.Fprintf(&b, " -fa on -ctk %s -ctv %s", s.KVType.Name, s.KVType.Name)
+		}
+		// Tables that llama.cpp keeps on the CPU by default, moved to the GPU.
+		var ot []string
+		if p.LookupOnGPU {
+			ot = append(ot, "engram", "per_layer_token_embd", "ngram_embed", "hash_embed") // same names as model.lookupRe
+		}
+		if p.EmbedOnGPU {
+			ot = append(ot, "token_embd")
+		}
+		if len(ot) > 0 {
+			fmt.Fprintf(&b, ` -ot "%s=CUDA0"`, strings.Join(ot, "|"))
 		}
 		if s.MMProj == nil && len(in.Repo.ExtrasOf(source.ExtraMMProj)) > 0 {
 			b.WriteString(" --no-mmproj")

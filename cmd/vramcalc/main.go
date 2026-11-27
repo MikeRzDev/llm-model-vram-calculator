@@ -11,13 +11,16 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/mattn/go-isatty"
 
+	"vramcalc/internal/browse"
 	"vramcalc/internal/calc"
 	"vramcalc/internal/estimate"
 	"vramcalc/internal/hf"
 	"vramcalc/internal/hw"
+	"vramcalc/internal/quote"
 	"vramcalc/internal/report"
 	"vramcalc/internal/source"
 	"vramcalc/internal/tui"
@@ -43,7 +46,21 @@ type options struct {
 	parallel, ubatch, gpus                    int
 	vram, ram, overhead, kvPerToken           float64
 	mmproj, draft, jsonOut, plain, unified    bool
-	noUnified                                 bool
+	noUnified, minSpecs                       bool
+
+	// Machine quote with a bring-your-own model.
+	quoteCountry, quoteCurrency string
+	llm                         quote.LLM
+	llmTimeout                  time.Duration
+	saveLLM                     bool
+	setup                       bool
+	livePrices, browserSetup    bool
+	retailers, buyer, proxy     string
+	qs                          quote.Settings
+	speed                       bool
+	gpuBW, ramBW                float64
+	savedTimeout                int  // minutes, from the saved setup
+	timeoutSet                  bool // --llm-timeout given
 }
 
 func main() {
@@ -74,6 +91,25 @@ func main() {
 	fs.StringVar(&o.rev, "rev", "", "revision / branch (default: main, or the one in the URL)")
 	fs.BoolVar(&o.jsonOut, "json", false, "print JSON instead of opening the TUI")
 	fs.BoolVar(&o.plain, "plain", false, "print a plain-text report instead of opening the TUI")
+	fs.StringVar(&o.quoteCountry, "quote", "", "price a complete machine for this config in a country (e.g. Mexico, DE; - = the saved one) with your own model (--llm)")
+	fs.StringVar(&o.quoteCurrency, "quote-currency", "", "currency for --quote (default: the country's)")
+	fs.StringVar(&o.llm.Provider, "llm", "", "model backend for --quote: openai or anthropic (a compatible endpoint, --llm-url), or claude, codex, grok (headless CLIs)")
+	fs.StringVar(&o.llm.URL, "llm-url", "", "OpenAI- or Anthropic-compatible endpoint, e.g. http://localhost:8080/v1 (llama-server), http://localhost:11434/v1 (Ollama)")
+	fs.StringVar(&o.llm.Model, "llm-model", "", "model id for --llm (default: the endpoint's first model, or the CLI's default)")
+	fs.StringVar(&o.llm.APIKey, "llm-key", "", "API key for --llm-url (default: $VRAMCALC_LLM_KEY, or --llm-key-env); never saved")
+	fs.StringVar(&o.llm.APIKeyEnv, "llm-key-env", "", "name of an env var holding the API key for --llm-url")
+	fs.DurationVar(&o.llmTimeout, "llm-timeout", 20*time.Minute, "give up on the quote after this long")
+	fs.BoolVar(&o.speed, "speed", false, "print the tokens/s estimate (slowest to very fast reference machines, plus yours)")
+	fs.Float64Var(&o.gpuBW, "gpu-bw", 0, "your GPU memory bandwidth in GB/s for the speed estimate (default: looked up from the GPU name)")
+	fs.Float64Var(&o.ramBW, "ram-bw", 0, "your RAM bandwidth in GB/s for the speed estimate (default: 2-ch DDR5, 90 GB/s)")
+	fs.BoolVar(&o.livePrices, "live-prices", false, "check real prices on retailer sites with the Camoufox browser (needs uv; see --browser-setup)")
+	fs.StringVar(&o.retailers, "retailers", "", "retailers for --live-prices: a preset (consumer, enterprise, all) and/or names, comma-separated (default: by --buyer)")
+	fs.StringVar(&o.buyer, "buyer", "", "who is buying: consumer (default) or enterprise (business-grade, new parts, business resellers)")
+	fs.StringVar(&o.proxy, "proxy", "", "proxy for --live-prices, e.g. http://user:pass@proxy.corp:8080 (to see prices as a buyer in that country)")
+	fs.BoolVar(&o.browserSetup, "browser-setup", false, "install the Camoufox browser used by --live-prices (~2.4 GB, once)")
+	fs.BoolVar(&o.setup, "setup", false, "open the model setup screen (backend, endpoint, model, country for quotes)")
+	fs.BoolVar(&o.saveLLM, "save-llm", false, "save --llm, --llm-url, --llm-model, --llm-key-env, --quote and --quote-currency as defaults")
+	fs.BoolVar(&o.minSpecs, "min-specs", false, "print the minimum hardware (GPU, Apple Silicon, CPU) for this config instead of checking the local machine")
 
 	// Allow flags before and after the URL.
 	var positional []string
@@ -99,9 +135,48 @@ func main() {
 		fail(err)
 	}
 	client := hf.NewClient(o.token)
+	qs, err := quoteSettings(fs, o)
+	if err != nil {
+		fail(err)
+	}
+	if o.browserSetup {
+		if err := browserSetup(); err != nil {
+			fail(err)
+		}
+		return
+	}
+	o.qs = qs
+	if o.saveLLM {
+		if qs.LLM, err = qs.LLM.Resolve(); err != nil {
+			fail(err)
+		}
+		p, err := qs.Save()
+		if err != nil {
+			fail(err)
+		}
+		fmt.Fprintf(os.Stderr, "saved quote defaults to %s\n", p)
+		if url == "" {
+			return
+		}
+	}
+	o.llm, o.quoteCountry, o.quoteCurrency = qs.LLM, flagOr(fs, "quote", o.quoteCountry, ""), qs.Currency
+	o.savedTimeout, o.timeoutSet = qs.TimeoutMin, flagOr(fs, "llm-timeout", "set", "") != ""
+	if o.quoteCountry == "-" {
+		if o.quoteCountry = qs.Country; o.quoteCountry == "" {
+			fail(errors.New("--quote - uses the saved country, but none is saved (--quote <country> --save-llm)"))
+		}
+	}
 
+	if (o.minSpecs || o.speed || o.quoteCountry != "") && !o.jsonOut {
+		o.plain = true
+	}
 	if !o.jsonOut && !o.plain {
-		if err := tui.Run(tui.Config{URL: url, Client: client, Settings: settings, Quant: o.quant, Rev: o.rev}); err != nil {
+		tcfg := tui.Config{URL: url, Client: client, Settings: settings, Quant: o.quant, Rev: o.rev,
+			Quote: qs, Setup: o.setup}
+		if o.timeoutSet {
+			tcfg.QuoteTimeout = o.llmTimeout // else the saved timeout or the default
+		}
+		if err := tui.Run(tcfg); err != nil {
 			fail(err)
 		}
 		return
@@ -114,6 +189,62 @@ func main() {
 	if err := runBatch(ctx, client, url, o, settings); err != nil {
 		fail(err)
 	}
+}
+
+// quoteSettings merges the saved quote setup with the flags given.
+func quoteSettings(fs *flag.FlagSet, o options) (quote.Settings, error) {
+	qs, err := quote.LoadSettings()
+	if err != nil {
+		p, _ := quote.ConfigPath()
+		return qs, fmt.Errorf("reading %s: %w", p, err)
+	}
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	if set["llm"] || set["llm-url"] {
+		// A new backend: don't mix it with the saved one's URL / model / key.
+		qs.LLM = quote.LLM{Provider: o.llm.Provider, URL: o.llm.URL}
+	}
+	if set["llm-model"] {
+		qs.LLM.Model = o.llm.Model
+	}
+	if set["llm-key-env"] {
+		qs.LLM.APIKeyEnv = o.llm.APIKeyEnv
+	}
+	qs.LLM.APIKey = o.llm.APIKey
+	if set["quote"] && o.quoteCountry != "-" {
+		qs.Country = o.quoteCountry
+	}
+	if set["quote-currency"] {
+		qs.Currency = o.quoteCurrency
+	}
+	if set["live-prices"] {
+		qs.LivePrices.Enabled = o.livePrices
+	}
+	if set["retailers"] {
+		qs.LivePrices.Retailers = browse.SplitList(o.retailers)
+	}
+	if set["proxy"] {
+		qs.LivePrices.Proxy = o.proxy
+	}
+	if set["buyer"] {
+		switch b := strings.ToLower(strings.TrimSpace(o.buyer)); b {
+		case "consumer", "enterprise":
+			qs.Buyer = b
+		default:
+			return qs, fmt.Errorf("--buyer must be consumer or enterprise, not %q", o.buyer)
+		}
+	}
+	return qs, nil
+}
+
+// flagOr returns v if the flag was given, else def.
+func flagOr(fs *flag.FlagSet, name, v, def string) string {
+	given := false
+	fs.Visit(func(f *flag.Flag) { given = given || f.Name == name })
+	if given {
+		return v
+	}
+	return def
 }
 
 func fail(err error) {
@@ -189,6 +320,7 @@ func buildSettings(o options) (calc.Settings, error) {
 	s := calc.Settings{
 		Context: ctxLen, Parallel: o.parallel, KVType: kvt, UBatch: o.ubatch,
 		KVOverride: o.kvPerToken, HW: h, GPUOverhead: int64(o.overhead * hw.GB),
+		GPUBW: o.gpuBW, RAMBW: o.ramBW,
 	}
 	if o.whatIf != "" {
 		p, err := findPreset(o.whatIf)
@@ -250,6 +382,10 @@ func runBatch(ctx context.Context, client *hf.Client, url string, o options, s c
 		variants = []*source.Variant{v}
 	case repo.PreferredVariant() != nil:
 		variants = []*source.Variant{repo.PreferredVariant()}
+	case o.quoteCountry != "" && len(repo.Variants) > 1:
+		v := repo.DefaultVariant()
+		fmt.Fprintf(os.Stderr, "quoting variant %s (pick another with --quant)\n", v.Name)
+		variants = []*source.Variant{v}
 	default:
 		variants = repo.Variants
 	}
@@ -269,6 +405,9 @@ func runBatch(ctx context.Context, client *hf.Client, url string, o options, s c
 	if tty {
 		fmt.Fprint(os.Stderr, "\r\033[K")
 	}
+	if o.quoteCountry != "" {
+		return runQuote(ctx, o, results[0], variants[0].Bytes)
+	}
 
 	if o.jsonOut {
 		enc := json.NewEncoder(os.Stdout)
@@ -277,6 +416,22 @@ func runBatch(ctx context.Context, client *hf.Client, url string, o options, s c
 			return enc.Encode(results[0])
 		}
 		return enc.Encode(results)
+	}
+	if o.speed {
+		if len(results) == 1 {
+			report.SpeedTable(os.Stdout, results[0])
+		} else {
+			report.SpeedSummary(os.Stdout, results)
+		}
+		return nil
+	}
+	if o.minSpecs {
+		if len(results) == 1 {
+			report.MinSpecs(os.Stdout, results[0])
+		} else {
+			report.MinSummary(os.Stdout, results)
+		}
+		return nil
 	}
 	if len(results) == 1 {
 		report.Detail(os.Stdout, results[0])
@@ -308,4 +463,112 @@ func applyExtras(repo *source.Repo, o options, s *calc.Settings) {
 			}
 		}
 	}
+}
+
+func runQuote(ctx context.Context, o options, r calc.Result, disk int64) error {
+	llm, err := o.llm.Resolve()
+	if err != nil {
+		return fmt.Errorf("%w\n  e.g. --llm-url http://localhost:8080/v1, --llm claude, --llm codex (add --save-llm to keep it)", err)
+	}
+	be, err := quote.New(llm)
+	if err != nil {
+		return err
+	}
+	if !o.jsonOut {
+		report.MinSpecs(os.Stdout, r)
+		fmt.Println()
+	}
+	timeout := o.llmTimeout
+	if o.savedTimeout > 0 && !o.timeoutSet {
+		timeout = time.Duration(o.savedTimeout) * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	live, err := o.qs.LiveLookup()
+	if browse.IsNoUV(err) || err == nil && live != nil {
+		if live, err = ensureBrowser(ctx, o.qs); err != nil {
+			return err
+		}
+	}
+	if err != nil {
+		return err
+	}
+	q, err := quote.Run(ctx, be, quote.Request{Result: r, DiskBytes: disk, Country: o.quoteCountry, Currency: o.quoteCurrency,
+		Buyer: o.qs.Buyer, Live: live, Progress: func(s string) { fmt.Fprintln(os.Stderr, s) }})
+	if err != nil {
+		return err
+	}
+	if o.jsonOut {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(map[string]any{"repo": r.Repo, "variant": r.Variant, "settings": r.Settings, "min_specs": r.MinSpec, "quote": q})
+	}
+	q.Write(os.Stdout)
+	return nil
+}
+
+// browserSetup installs the Camoufox browser and reports its version.
+func browserSetup() error {
+	b, err := browse.Find()
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	fmt.Fprintf(os.Stderr, "Installing Camoufox %s and its browser (~2.4 GB, once)…\n", browse.CamoufoxVersion)
+	if err := b.Install(ctx, os.Stderr); err != nil {
+		return err
+	}
+	st, err := b.Status(ctx)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(os.Stderr, "ready:", st)
+	return nil
+}
+
+// ensureBrowser makes sure live prices can run. In a terminal it offers to
+// install what is missing (uv via Homebrew, the Camoufox browser), or to
+// quote with model estimates instead; otherwise it explains what to run.
+func ensureBrowser(ctx context.Context, qs quote.Settings) (*quote.Live, error) {
+	checkCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	_, err := browse.Ready(checkCtx)
+	cancel()
+	if err == nil {
+		return qs.LiveLookup()
+	}
+	interactive := isatty.IsTerminal(os.Stdin.Fd()) && isatty.IsTerminal(os.Stderr.Fd())
+	noUV := browse.IsNoUV(err)
+	what := "the Camoufox browser (~2.4 GB, once)"
+	if noUV {
+		cmd, runnable := browse.UVInstallHint()
+		if !runnable {
+			return nil, fmt.Errorf("live prices need uv to run Camoufox: install it with %s, then run vramcalc --browser-setup (or drop --live-prices)", cmd)
+		}
+		what = "uv (brew install uv) and " + what
+	}
+	if !interactive {
+		return nil, fmt.Errorf("%v\n  run vramcalc --browser-setup once, or quote without --live-prices", err)
+	}
+	fmt.Fprintf(os.Stderr, "Live prices need %s, which is not installed.\nInstall now? [y] install  [n] quote with model estimates  [q] quit: ", what)
+	var ans string
+	fmt.Fscanln(os.Stdin, &ans)
+	switch strings.ToLower(strings.TrimSpace(ans)) {
+	case "y", "yes":
+	case "n", "no":
+		fmt.Fprintln(os.Stderr, "Quoting with model estimates.")
+		return nil, nil
+	default:
+		return nil, errors.New("cancelled")
+	}
+	if noUV {
+		fmt.Fprintln(os.Stderr, "Installing uv with Homebrew…")
+		if err := browse.InstallUV(ctx, os.Stderr); err != nil {
+			return nil, err
+		}
+	}
+	if err := browserSetup(); err != nil {
+		return nil, err
+	}
+	return qs.LiveLookup()
 }

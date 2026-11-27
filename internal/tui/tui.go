@@ -3,7 +3,9 @@ package tui
 
 import (
 	"context"
+	"fmt"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/bubbles/textinput"
@@ -13,6 +15,8 @@ import (
 	"vramcalc/internal/estimate"
 	"vramcalc/internal/hf"
 	"vramcalc/internal/hw"
+	"vramcalc/internal/quote"
+	"vramcalc/internal/report"
 	"vramcalc/internal/source"
 )
 
@@ -23,6 +27,10 @@ type Config struct {
 	Settings calc.Settings
 	Quant    string
 	Rev      string
+	// Machine quotes with the user's own model.
+	Quote        quote.Settings
+	QuoteTimeout time.Duration
+	Setup        bool // open the model setup screen first
 }
 
 type screen int
@@ -31,6 +39,7 @@ const (
 	screenInput screen = iota
 	screenLoading
 	screenResults
+	screenSetup // model setup for quotes
 )
 
 type (
@@ -44,6 +53,10 @@ type (
 	}
 	loadedMsg struct {
 		v   *source.Variant
+		err error
+	}
+	quoteDoneMsg struct {
+		q   *quote.Quote
 		err error
 	}
 )
@@ -77,8 +90,43 @@ type appModel struct {
 
 	focus      int
 	showHelp   bool
+	showMin    bool    // bottom panel: minimum hardware instead of fit
+	showSpeed  bool    // bottom panel: tokens/s estimate
 	pendingCmd tea.Cmd // async work requested by a control's set()
-	result     *calc.Result
+
+	// Quote screen.
+	askCountry  bool // the edit box asks for the quote country
+	showQuote   bool
+	quoting     bool
+	quoteCancel context.CancelFunc
+	quoteRes    *quote.Quote
+	quoteErr    string
+	quoteFor    string // what is being quoted
+	quoteWith   string // backend name
+	quoteScroll int
+
+	// Model setup screen.
+	setupBack   screen
+	setupFocus  int
+	setupNote   string
+	setupSaved  string
+	probing     bool
+	probeInfo   string
+	probeErr    string
+	probeModels []string
+
+	browserBusy       bool
+	browserInstalling bool
+	browserStatus     string
+	browserErr        string
+	offerInstall      bool   // the quote screen asks to install Camoufox
+	pendingQuote      bool   // start the quote once the browser is ready
+	skipLive          bool   // this quote without live prices
+	installLine       string // last line of the install output
+	installCh         chan string
+	quoteStage        string      // live progress of the running quote
+	quoteProg         chan string // progress lines from the quote goroutine
+	result            *calc.Result
 }
 
 // Run starts the TUI.
@@ -100,6 +148,9 @@ func Run(cfg Config) error {
 	sp.Style = styleAccent
 
 	m := appModel{cfg: cfg, input: ti, edit: ed, spin: sp, settings: cfg.Settings, width: 100, height: 40}
+	if cfg.Setup {
+		m.openSetup("")
+	}
 	m.vramAuto = cfg.Settings.HW.Unified && cfg.Settings.HW.VRAM == hw.MetalBudget(cfg.Settings.HW.RAM)
 	if cfg.Settings.Quant != nil {
 		for i, p := range estimate.QuantPresets {
@@ -114,6 +165,9 @@ func Run(cfg Config) error {
 
 func (m appModel) Init() tea.Cmd {
 	cmds := []tea.Cmd{textinput.Blink}
+	if m.cfg.Quote.LivePrices.Enabled {
+		cmds = append(cmds, browserCheckCmd()) // so a quote knows up front
+	}
 	if strings.TrimSpace(m.cfg.URL) != "" {
 		cmds = append(cmds, func() tea.Msg { return submitMsg{} })
 	}
@@ -239,7 +293,7 @@ func (m appModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case submitMsg:
 		return m, m.startOpen()
 	case spinner.TickMsg:
-		if m.screen != screenLoading {
+		if m.screen != screenLoading && !m.quoting && !m.probing && !m.browserInstalling && !m.browserBusy {
 			return m, nil
 		}
 		var cmd tea.Cmd
@@ -268,7 +322,7 @@ func (m appModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else if v := m.repo.PreferredVariant(); v != nil {
 			idx = indexOf(m.repo.Variants, v)
 		} else {
-			idx = defaultVariant(m.repo)
+			idx = indexOf(m.repo.Variants, m.repo.DefaultVariant())
 		}
 		return m, m.startLoad(idx)
 	case loadedMsg:
@@ -285,6 +339,49 @@ func (m appModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.variant = m.pending
 		m.screen = screenResults
 		m.recompute()
+		return m, nil
+	case browserMsg:
+		m.browserBusy, m.browserInstalling = false, false
+		m.browserStatus, m.browserErr = msg.status, ""
+		if msg.err != nil {
+			m.browserErr, m.browserStatus = msg.err.Error(), ""
+		}
+		if m.pendingQuote {
+			if msg.err == nil {
+				m.pendingQuote, m.offerInstall = false, false
+				return m, m.startQuote()
+			}
+			m.offerInstall = true
+		}
+		return m, nil
+	case installLineMsg:
+		if msg.ch != m.installCh {
+			return m, nil
+		}
+		m.installLine = msg.s
+		return m, listenInstall(msg.ch)
+	case quoteStageMsg:
+		if msg.ch != m.quoteProg {
+			return m, nil // from an earlier quote
+		}
+		m.quoteStage = msg.s
+		return m, listenStage(msg.ch)
+	case probeMsg:
+		m.probing = false
+		m.probeInfo, m.probeErr = msg.info, ""
+		if msg.err != nil {
+			m.probeErr = msg.err.Error()
+		}
+		if len(msg.models) > 0 {
+			m.probeModels = msg.models
+		}
+		return m, nil
+	case quoteDoneMsg:
+		m.quoting = false
+		m.quoteRes, m.quoteErr = msg.q, ""
+		if msg.err != nil {
+			m.quoteErr = msg.err.Error()
+		}
 		return m, nil
 	case tea.KeyMsg:
 		return m.handleKey(msg)
@@ -306,25 +403,6 @@ func indexOf(vs []*source.Variant, v *source.Variant) int {
 	return 0
 }
 
-// defaultVariant picks a sensible starting quant: Q4_K_M-like if present,
-// else the checkpoint, else the middle one.
-func defaultVariant(r *source.Repo) int {
-	prefs := []string{"Q4_K_M", "Q4_K_XL", "Q4_K_S", "Q4_0", "IQ4_XS", "MXFP4"}
-	for _, p := range prefs {
-		for i, v := range r.Variants {
-			if strings.EqualFold(strings.TrimPrefix(strings.ToUpper(v.Name), "UD-"), p) {
-				return i
-			}
-		}
-	}
-	for i, v := range r.Variants {
-		if v.Format != source.FormatGGUF {
-			return i
-		}
-	}
-	return len(r.Variants) / 2
-}
-
 func (m appModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if k.String() == "ctrl+c" {
 		if m.cancel != nil {
@@ -333,8 +411,13 @@ func (m appModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 	}
 	switch m.screen {
+	case screenSetup:
+		return m.handleSetupKey(k)
 	case screenInput:
 		switch k.String() {
+		case "ctrl+s":
+			m.openSetup("")
+			return m, nil
 		case "enter":
 			return m, m.startOpen()
 		case "esc":
@@ -363,6 +446,59 @@ func (m appModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 
 	// Results screen.
+	if m.askCountry {
+		switch k.String() {
+		case "enter":
+			m.askCountry = false
+			country := strings.TrimSpace(m.edit.Value())
+			if country == "" {
+				return m, nil
+			}
+			m.cfg.Quote.Country = country
+			return m, m.beginQuote()
+		case "esc":
+			m.askCountry = false
+			return m, nil
+		}
+		var cmd tea.Cmd
+		m.edit, cmd = m.edit.Update(k)
+		return m, cmd
+	}
+	if m.showQuote && (m.offerInstall || m.pendingQuote) {
+		return m.handleOfferKey(k)
+	}
+	if m.showQuote {
+		switch k.String() {
+		case "q":
+			if m.quoteCancel != nil {
+				m.quoteCancel()
+			}
+			return m, tea.Quit
+		case "esc", "p", "b":
+			if m.quoting && m.quoteCancel != nil {
+				m.quoteCancel()
+				m.quoting = false
+			}
+			m.showQuote = false
+		case "up", "k":
+			m.quoteScroll = max(0, m.quoteScroll-1)
+		case "down", "j":
+			m.quoteScroll++
+		case "pgup":
+			m.quoteScroll = max(0, m.quoteScroll-10)
+		case "pgdown", " ":
+			m.quoteScroll += 10
+		case "r":
+			if !m.quoting {
+				return m, m.beginQuote()
+			}
+		case "n":
+			if !m.quoting {
+				return m, m.askForCountry()
+			}
+		}
+		return m, nil
+	}
 	if m.editing {
 		switch k.String() {
 		case "enter":
@@ -395,6 +531,19 @@ func (m appModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 	case "?":
 		m.showHelp = !m.showHelp
+	case "m":
+		m.showMin, m.showSpeed = !m.showMin, false
+	case "t":
+		m.showSpeed, m.showMin = !m.showSpeed, false
+		m.focus = min(m.focus, len(m.controls())-1)
+	case "s":
+		m.openSetup("")
+	case "p":
+		if m.quoting || m.quoteRes != nil || m.quoteErr != "" {
+			m.showQuote = true // the running or last quote
+			return m, nil
+		}
+		return m, m.askForCountry()
 	case "b", "esc", "u":
 		m.screen = screenInput
 		m.input.Focus()
@@ -420,6 +569,97 @@ func (m appModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 	return m, nil
+}
+
+// quoteTitle describes the config being quoted.
+func (m appModel) quoteTitle() string {
+	if m.result == nil {
+		return ""
+	}
+	r := m.result
+	return fmt.Sprintf("%s · %s · %s ctx × %d · KV %s", r.Repo, r.Variant, report.Tokens(r.Settings.Context), r.Settings.Parallel, r.Settings.KVType)
+}
+
+type quoteStageMsg struct {
+	s  string
+	ch chan string
+}
+
+func listenStage(ch chan string) tea.Cmd {
+	return func() tea.Msg {
+		s, ok := <-ch
+		if !ok {
+			return nil
+		}
+		return quoteStageMsg{s, ch}
+	}
+}
+
+// askForCountry opens the country prompt for a quote.
+func (m *appModel) askForCountry() tea.Cmd {
+	l := m.cfg.Quote.LLM
+	if l.Provider == "" && l.URL == "" || isHTTP(l.Provider) && l.URL == "" {
+		m.openSetup("Set up the model that prices machines first: paste your endpoint, or pick claude / codex / grok.")
+		return nil
+	}
+	m.askCountry = true
+	m.edit.SetValue(m.cfg.Quote.Country)
+	m.edit.CursorEnd()
+	return m.edit.Focus()
+}
+
+// startQuote asks the configured model for a machine quote for the current
+// result, in the background.
+func (m *appModel) startQuote() tea.Cmd {
+	if m.result == nil {
+		return nil
+	}
+	llm, err := m.cfg.Quote.LLM.Resolve()
+	var be quote.Backend
+	if err == nil {
+		be, err = quote.New(llm)
+	}
+	m.showQuote, m.quoteRes, m.quoteScroll = true, nil, 0
+	if err != nil {
+		m.quoteErr = err.Error()
+		return nil
+	}
+	if m.quoteCancel != nil {
+		m.quoteCancel()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), m.quoteTimeout())
+	m.quoteCancel = cancel
+	m.quoting, m.quoteErr, m.quoteWith = true, "", be.Name()
+	live, err := m.cfg.Quote.LiveLookup()
+	if m.skipLive {
+		live, err = nil, nil
+	}
+	if err != nil {
+		cancel()
+		m.quoting, m.quoteErr = false, err.Error()
+		return nil
+	}
+	prog := make(chan string, 16)
+	m.quoteProg, m.quoteStage = prog, ""
+	r := *m.result
+	m.quoteFor = m.quoteTitle()
+	req := quote.Request{Result: r, DiskBytes: m.repo.Variants[m.variant].Bytes, Country: m.cfg.Quote.Country, Currency: m.cfg.Quote.Currency,
+		Buyer: m.cfg.Quote.Buyer, Live: live,
+		Progress: func(s string) {
+			select {
+			case prog <- s:
+			default:
+			}
+		}}
+	return tea.Batch(listenStage(prog), func() tea.Msg {
+		defer cancel()
+		defer close(prog)
+		q, err := quote.Run(ctx, be, req)
+		if ctx.Err() == context.Canceled {
+			err = nil // the user went back; drop silently
+		}
+		return quoteDoneMsg{q, err}
+	}, m.spin.Tick)
 }
 
 func (m *appModel) applyStep(c control, dir int) tea.Cmd {

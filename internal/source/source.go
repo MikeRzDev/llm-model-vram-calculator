@@ -308,6 +308,28 @@ func (r *Repo) PreferredVariant() *Variant {
 	return nil
 }
 
+// DefaultVariant picks a sensible starting quant: Q4_K_M-like if present,
+// else the checkpoint, else the middle one.
+func (r *Repo) DefaultVariant() *Variant {
+	prefs := []string{"Q4_K_M", "Q4_K_XL", "Q4_K_S", "Q4_0", "IQ4_XS", "MXFP4"}
+	for _, p := range prefs {
+		for _, v := range r.Variants {
+			if strings.EqualFold(strings.TrimPrefix(strings.ToUpper(v.Name), "UD-"), p) {
+				return v
+			}
+		}
+	}
+	for _, v := range r.Variants {
+		if v.Format != FormatGGUF {
+			return v
+		}
+	}
+	if len(r.Variants) == 0 {
+		return nil
+	}
+	return r.Variants[len(r.Variants)/2]
+}
+
 // Load reads the headers of every file in v (concurrently) and fills
 // v.Weights (and v.Arch for GGUF). It is safe to call repeatedly.
 func (r *Repo) Load(ctx context.Context, v *Variant, prog Progress) error {

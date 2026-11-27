@@ -34,10 +34,13 @@ var (
 	styleBox    = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(colDim).Padding(0, 1)
 	styleSel    = lipgloss.NewStyle().Foreground(colAccent).Bold(true)
 	styleCmd    = lipgloss.NewStyle().Foreground(colGood)
+	styleWarn   = lipgloss.NewStyle().Foreground(colWarn)
 )
 
 func (m appModel) View() string {
 	switch m.screen {
+	case screenSetup:
+		return m.viewSetup()
 	case screenInput:
 		return m.viewInput()
 	case screenLoading:
@@ -73,7 +76,7 @@ func (m appModel) viewInput() string {
 	if m.result != nil {
 		esc = "back to results"
 	}
-	b.WriteString(styleDim.Render("  enter load · esc " + esc + " · ctrl+c quit"))
+	b.WriteString(styleDim.Render("  enter load · ctrl+s model setup (quotes) · esc " + esc + " · ctrl+c quit"))
 	return b.String()
 }
 
@@ -97,6 +100,9 @@ func (m appModel) viewLoading() string {
 func (m appModel) viewResults() string {
 	if m.result == nil || m.repo == nil {
 		return m.viewLoading()
+	}
+	if m.showQuote {
+		return m.viewQuote()
 	}
 	r := m.result
 	w := max(m.width, 60)
@@ -123,11 +129,28 @@ func (m appModel) viewResults() string {
 	} else {
 		top = lipgloss.JoinVertical(lipgloss.Left, settings, breakdown)
 	}
-	fit := styleBox.Width(w - 4).Render(m.viewFit(w - 8))
+	bottom := m.viewFit(w - 8)
+	switch {
+	case m.showMin:
+		bottom = m.viewMinSpecs(w - 8)
+	case m.showSpeed:
+		bottom = m.viewSpeed(w - 8)
+	}
+	fit := styleBox.Width(w - 4).Render(bottom)
 
-	help := styleDim.Render(" ↑↓ select · ←→ change · e edit · b new URL · ? help · q quit")
+	mKey := "m min specs · t tok/s"
+	switch {
+	case m.showMin:
+		mKey = "m fit · t tok/s"
+	case m.showSpeed:
+		mKey = "m min specs · t fit"
+	}
+	help := styleDim.Render(" ↑↓ select · ←→ change · e edit · " + mKey + " · p quote · s model setup · b new URL · ? help · q quit")
 	if m.editing {
 		help = styleDim.Render(" enter apply · esc cancel")
+	}
+	if m.askCountry {
+		help = m.countryPrompt()
 	}
 	parts := []string{head, top, fit}
 	if m.status != "" {
@@ -143,7 +166,18 @@ func (m appModel) viewResults() string {
 func (m appModel) viewControls(ctls []control, width int) string {
 	var b strings.Builder
 	b.WriteString(styleBold.Render("Settings") + "\n")
-	labelW := 18
+	b.WriteString(m.viewControlList(ctls, width, 18) + "\n")
+	hwSrc := m.settings.HW.Source
+	if m.settings.HW.GPUName != "" {
+		hwSrc += " · " + m.settings.HW.GPUName
+	}
+	b.WriteString(styleDim.Render(shorten("hardware: "+hwSrc, width)))
+	return b.String()
+}
+
+// viewControlList renders selectable rows; m.focus is the selected one.
+func (m appModel) viewControlList(ctls []control, width, labelW int) string {
+	var b strings.Builder
 	for i, c := range ctls {
 		sel := i == m.focus
 		cursor := "  "
@@ -167,12 +201,7 @@ func (m appModel) viewControls(ctls []control, width int) string {
 		}
 		b.WriteString(line + "\n")
 	}
-	hwSrc := m.settings.HW.Source
-	if m.settings.HW.GPUName != "" {
-		hwSrc += " · " + m.settings.HW.GPUName
-	}
-	b.WriteString(styleDim.Render(shorten("hardware: "+hwSrc, width)))
-	return b.String()
+	return strings.TrimSuffix(b.String(), "\n")
 }
 
 func (m appModel) viewBreakdown(width int) string {
@@ -373,6 +402,135 @@ func (m appModel) viewFit(width int) string {
 	return b.String()
 }
 
+// viewMinSpecs shows the smallest hardware for the current settings,
+// independent of the configured machine.
+func (m appModel) viewMinSpecs(width int) string {
+	r := m.result
+	var b strings.Builder
+	b.WriteString(styleBold.Render("Minimum hardware") + styleDim.Render(fmt.Sprintf("  for %s · %s ctx × %d · KV %s",
+		r.Variant, report.Tokens(r.Settings.Context), r.Settings.Parallel, r.Settings.KVType)) + "\n")
+	labelW := 18
+	for _, l := range report.MinSpecLines(r.MinSpec) {
+		label, text := l[0], l[1]
+		st := lipgloss.NewStyle()
+		if label == "" {
+			st = styleDim
+		}
+		wrapped := st.Width(max(10, width-labelW)).Render(text)
+		lines := strings.Split(wrapped, "\n")
+		for i, ln := range lines {
+			lab := strings.Repeat(" ", labelW)
+			if i == 0 && label != "" {
+				lab = styleAccent.Render(fmt.Sprintf("%-*s", labelW, label))
+			}
+			b.WriteString(lab + ln + "\n")
+		}
+	}
+	b.WriteString("\n" + styleDim.Render(fmt.Sprintf("RAM leaves %.0f%% for the OS · multi-GPU assumes an even split · m back to fit",
+		planner.OSReserve*100)))
+	return b.String()
+}
+
+// viewSpeed shows the tokens/s estimate for the current settings.
+func (m appModel) viewSpeed(width int) string {
+	r := m.result
+	var b strings.Builder
+	b.WriteString(styleBold.Render("Speed estimate") + styleDim.Render(fmt.Sprintf("  %s · %s ctx · KV %s · tokens/s, one sequence",
+		r.Variant, report.Tokens(r.Settings.Context), r.Settings.KVType)) + "\n")
+	lines := report.SpeedLines(*r)
+	wTier, wMach, wPlace := 10, 10, 10
+	for _, l := range lines {
+		wTier, wMach, wPlace = max(wTier, len(l[0])), max(wMach, lipgloss.Width(l[1])), max(wPlace, len(l[2]))
+	}
+	wMach = min(wMach, max(16, width-wTier-wPlace-34))
+	b.WriteString(styleDim.Render(fmt.Sprintf("%-*s  %-*s  %-*s  %15s  %8s", wTier, "", wMach, "machine", wPlace, "placement", "generate", "prompt")) + "\n")
+	tierColor := map[string]lipgloss.TerminalColor{"slowest": colBad, "slow": colWarn, "normal": segDense, "fast": colGood, "very fast": segExtra, "yours": colAccent}
+	for _, l := range lines {
+		st := lipgloss.NewStyle().Foreground(tierColor[l[0]])
+		if l[0] == "yours" {
+			st = st.Bold(true)
+		}
+		b.WriteString(st.Render(fmt.Sprintf("%-*s", wTier, l[0])) + "  " +
+			fmt.Sprintf("%-*s  %-*s  ", wMach, shorten(l[1], wMach), wPlace, l[2]) +
+			styleBold.Render(fmt.Sprintf("%15s", l[3])) + fmt.Sprintf("  %8s", l[4]) + "\n")
+	}
+	for _, n := range report.SpeedNote(*r) {
+		b.WriteString(styleDim.Render(shorten(n, width)) + "\n")
+	}
+	return strings.TrimSuffix(b.String(), "\n")
+}
+
+func (m appModel) countryPrompt() string {
+	live := "live prices off (model setup: s on the results)"
+	if m.cfg.Quote.LivePrices.Enabled {
+		live = "live prices on"
+		if m.browserErr != "" {
+			live = "live prices on · browser not installed"
+		}
+	}
+	return styleSel.Render(" Quote for country ") + m.edit.View() + styleDim.Render("  enter ask your model · "+live+" · esc cancel")
+}
+
+// viewQuote is the full-screen machine quote.
+func (m appModel) viewQuote() string {
+	w := max(m.width, 60)
+	inner := w - 8
+	var body []string
+	switch {
+	case m.offerInstall || m.browserInstalling && m.pendingQuote:
+		body = m.offerLines(inner)
+	case m.pendingQuote && m.browserBusy:
+		body = []string{m.spin.View() + " Checking the live-price browser…"}
+	case m.quoting:
+		stage := m.quoteStage
+		if stage == "" {
+			stage = "Asking " + m.quoteWith + " for a quote in " + m.cfg.Quote.Country + "…"
+		}
+		body = []string{
+			m.spin.View() + " " + stage,
+			"",
+			styleDim.Render("Headless agents search the web for current prices and can take a few minutes; local models depend on your hardware."),
+		}
+	case m.quoteErr != "":
+		body = []string{styleErr.Render("✗ quote failed"), ""}
+		body = append(body, strings.Split(lipgloss.NewStyle().Width(inner).Render(m.quoteErr), "\n")...)
+	case m.quoteRes != nil:
+		body = strings.Split(lipgloss.NewStyle().Width(inner).Render(strings.TrimRight(m.quoteRes.String(), "\n")), "\n")
+	}
+	// Scroll: header (3 lines), box border (2), help (1).
+	avail := max(5, m.height-6)
+	maxScroll := max(0, len(body)-avail)
+	scroll := min(m.quoteScroll, maxScroll)
+	visible := body[scroll:min(len(body), scroll+avail)]
+	title := styleBold.Render("Machine quote") + styleDim.Render("  "+m.quoteFor)
+	box := styleBox.Width(w - 4).Render(title + "\n" + strings.Join(visible, "\n"))
+
+	help := " esc/p back"
+	switch {
+	case m.offerInstall || m.pendingQuote:
+		help = " n model estimates · s setup · esc cancel"
+		if m.canInstall() {
+			help = " y install ·" + help
+		}
+		if m.browserInstalling {
+			help = " esc hide (the install continues)"
+		}
+	case m.quoting:
+		help = " esc cancel"
+	default:
+		help += " · r re-run · n other country"
+	}
+	if maxScroll > 0 {
+		help = fmt.Sprintf(" ↑↓ scroll (%d/%d) ·", scroll, maxScroll) + help
+	}
+	help += " · q quit"
+	footer := styleDim.Render(help)
+	if m.askCountry {
+		footer = m.countryPrompt()
+	}
+	return lipgloss.JoinVertical(lipgloss.Left, m.header(), box, footer)
+}
+
 func ctxOr(n int) string {
 	if n == 0 {
 		return "none"
@@ -386,6 +544,10 @@ func (m appModel) viewHelp() string {
 		"↑/↓ k/j tab     move between settings",
 		"←/→ h/l + / -   change the selected value",
 		"e / enter       type a value (context like 32k or 1m, sizes in GiB)",
+		"m               toggle minimum hardware / fit on your hardware",
+		"t               tokens/s estimate: slowest to very fast reference machines, plus yours",
+		"p               price a complete machine in your country with your own model",
+		"s               model setup: the endpoint or CLI (claude, codex, grok) used for quotes",
 		"b / esc         enter another model URL",
 		"q / ctrl+c      quit",
 		"",
