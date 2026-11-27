@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"os"
 	"os/signal"
 	"strconv"
@@ -73,12 +74,12 @@ func main() {
 	}
 	fs.StringVar(&o.quant, "quant", "", "GGUF variant to use (e.g. Q4_K_M, UD-Q4_K_XL); default: all (plain/json) or picker (TUI)")
 	fs.StringVar(&o.ctx, "ctx", "8k", "context length per sequence (e.g. 8192, 32k, 1m)")
-	fs.StringVar(&o.kvType, "kv-type", "f16", "KV cache type: f16, bf16, f32, q8_0, fp8, q5_1, q5_0, q4_1, q4_0")
+	fs.StringVar(&o.kvType, "kv-type", "f16", "KV cache type: f16, bf16, f32, q8_0, fp8, q5_1, q5_0, q4_1, q4_0, iq4_nl")
 	fs.IntVar(&o.parallel, "parallel", 1, "concurrent sequences (llama.cpp -np / vLLM max-num-seqs)")
 	fs.IntVar(&o.ubatch, "ubatch", 512, "physical batch size (llama.cpp -ub), affects the compute buffer")
-	fs.Float64Var(&o.vram, "vram", -1, "total GPU memory in GiB (default: auto-detect; 0 = no GPU)")
+	fs.Float64Var(&o.vram, "vram", -1, "GPU memory in GiB, the total over all cards (default: auto-detect; 0 = no GPU)")
 	fs.Float64Var(&o.ram, "ram", -1, "system RAM in GiB (default: auto-detect)")
-	fs.IntVar(&o.gpus, "gpus", 0, "number of GPUs (default: auto-detect)")
+	fs.IntVar(&o.gpus, "gpus", 0, "number of GPUs sharing --vram (default: auto-detect; more than 1 means discrete cards)")
 	fs.BoolVar(&o.unified, "unified", false, "treat memory as unified (Apple Silicon); --vram is then the GPU working-set limit")
 	fs.BoolVar(&o.noUnified, "discrete", false, "treat the GPU as discrete even on Apple Silicon")
 	fs.Float64Var(&o.overhead, "gpu-overhead", 0.5, "runtime overhead per discrete GPU in GiB (CUDA context etc.)")
@@ -263,10 +264,11 @@ func parseTokens(s string) (int, error) {
 		mult, s = 1024*1024, strings.TrimSuffix(s, "m")
 	}
 	f, err := strconv.ParseFloat(s, 64)
-	if err != nil || f <= 0 {
-		return 0, fmt.Errorf("invalid context length %q", s)
+	n := f * float64(mult)
+	if err != nil || math.IsNaN(n) || n < 1 || n > 1<<31 {
+		return 0, fmt.Errorf("invalid context length %q (want a number of tokens such as 8192, 32k or 1m)", s)
 	}
-	return int(f * float64(mult)), nil
+	return int(n), nil
 }
 
 func buildSettings(o options) (calc.Settings, error) {
@@ -287,6 +289,18 @@ func buildSettings(o options) (calc.Settings, error) {
 		if h.VRAM == 0 && h.RAM > 0 {
 			h.VRAM = hw.MetalBudget(h.RAM)
 		}
+	}
+	if o.gpus > 1 && h.Unified {
+		if o.unified {
+			return calc.Settings{}, errors.New("--gpus > 1 does not go with --unified: unified memory is one pool")
+		}
+		h = hw.Hardware{RAM: h.RAM, Source: h.Source} // several cards: a discrete-GPU machine, not this Mac
+	}
+	if o.ram == 0 || o.ram < 0 && o.ram != -1 {
+		return calc.Settings{}, errors.New("--ram must be greater than 0 (GiB)")
+	}
+	if o.vram < 0 && o.vram != -1 || o.overhead < 0 || o.parallel < 1 || o.gpus < 0 {
+		return calc.Settings{}, errors.New("--vram, --gpu-overhead and --gpus cannot be negative, and --parallel is at least 1")
 	}
 	manual := false
 	if o.ram >= 0 {
@@ -319,7 +333,7 @@ func buildSettings(o options) (calc.Settings, error) {
 	}
 	s := calc.Settings{
 		Context: ctxLen, Parallel: o.parallel, KVType: kvt, UBatch: o.ubatch,
-		KVOverride: o.kvPerToken, HW: h, GPUOverhead: int64(o.overhead * hw.GB),
+		KVOverride: o.kvPerToken, HW: h, GPUOverhead: overheadBytes(o.overhead),
 		GPUBW: o.gpuBW, RAMBW: o.ramBW,
 	}
 	if o.whatIf != "" {
@@ -330,6 +344,15 @@ func buildSettings(o options) (calc.Settings, error) {
 		s.Quant = &p
 	}
 	return s, nil
+}
+
+// overheadBytes turns --gpu-overhead (GiB) into the planner's setting, where
+// 0 stands for the default: an explicit 0 becomes "none".
+func overheadBytes(gib float64) int64 {
+	if gib == 0 {
+		return -1
+	}
+	return int64(gib * hw.GB)
 }
 
 func findPreset(name string) (estimate.QuantPreset, error) {
@@ -368,6 +391,12 @@ func runBatch(ctx context.Context, client *hf.Client, url string, o options, s c
 		return err
 	}
 	applyExtras(repo, o, &s)
+	if s.Draft != nil {
+		// The draft keeps its own KV cache; its header gives the size.
+		if _, err := repo.LoadExtraArch(ctx, *s.Draft); err != nil && tty {
+			fmt.Fprintf(os.Stderr, "\r\033[Kdraft header: %v\n", err)
+		}
+	}
 
 	var variants []*source.Variant
 	switch {

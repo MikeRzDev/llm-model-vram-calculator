@@ -4,6 +4,7 @@ package planner
 
 import (
 	"fmt"
+	"math"
 	"strings"
 
 	"vramcalc/internal/estimate"
@@ -34,23 +35,39 @@ type Item struct {
 
 // Plan is the placement result.
 type Plan struct {
-	Items    []Item   `json:"items"`
-	VRAMUsed int64    `json:"vram_used"`
-	VRAMCap  int64    `json:"vram_capacity"`
-	RAMUsed  int64    `json:"ram_used"`
-	RAMCap   int64    `json:"ram_capacity"`
-	Unified  bool     `json:"unified_memory"`
-	Verdict  Verdict  `json:"-"`
-	VerdictS string   `json:"verdict"`
-	Summary  string   `json:"summary"`
-	Layers   int      `json:"layers"`
-	NGL      int      `json:"n_gpu_layers"` // layers on GPU (== Layers means all, incl. output)
-	NCPUMoE  int      `json:"n_cpu_moe"`    // layers whose experts stay in RAM
-	ShortBy  int64    `json:"short_by,omitempty"`
-	Hints    []string `json:"hints,omitempty"`
+	Items    []Item  `json:"items"`
+	VRAMUsed int64   `json:"vram_used"`
+	VRAMCap  int64   `json:"vram_capacity"`
+	RAMUsed  int64   `json:"ram_used"`
+	RAMCap   int64   `json:"ram_capacity"`
+	Unified  bool    `json:"unified_memory"`
+	Verdict  Verdict `json:"-"`
+	VerdictS string  `json:"verdict"`
+	Summary  string  `json:"summary"`
+	Layers   int     `json:"layers"`
+	NGL      int     `json:"n_gpu_layers"` // transformer blocks on GPU
+	// OutputOnGPU: the output head is on the GPU. llama.cpp's -ngl counts it
+	// as a layer and offloads it first, so the flag value is NGL + 1.
+	OutputOnGPU bool     `json:"output_on_gpu"`
+	NCPUMoE     int      `json:"n_cpu_moe"` // layers whose experts stay in RAM
+	ShortBy     int64    `json:"short_by,omitempty"`
+	Hints       []string `json:"hints,omitempty"`
 	// Moved to VRAM because RAM cannot hold them (llama.cpp -ot ...=CUDA0).
 	LookupOnGPU bool `json:"lookup_on_gpu,omitempty"`
 	EmbedOnGPU  bool `json:"embeddings_on_gpu,omitempty"`
+
+	// tiedGPU is the size of the GPU-side copy of tied token embeddings
+	// (used as the output matrix), when it was placed.
+	tiedGPU int64
+}
+
+// NGLFlag is the value for llama.cpp's -ngl that gives this placement: the
+// output head counts as one layer, ahead of the blocks.
+func (p Plan) NGLFlag() int {
+	if !p.OutputOnGPU {
+		return 0
+	}
+	return p.NGL + 1
 }
 
 // Request is the input to Place.
@@ -61,29 +78,80 @@ type Request struct {
 	MMProj      int64
 	Draft       int64
 	HW          hw.Hardware
-	GPUOverhead int64 // runtime/context overhead per GPU (CUDA context etc.)
+	GPUOverhead int64 // runtime/context overhead per GPU (CUDA context etc.); 0 = the default, negative = none
+	// AllOnGPU: the engine keeps every tensor on the GPU (vLLM, PyTorch).
+	// Embeddings and lookup tables are not left in RAM, and tied
+	// embeddings are one tensor, not two.
+	AllOnGPU bool
+	// NoOutputHead: the model has no output matrix (encoders), so tied
+	// embeddings are not duplicated onto the GPU.
+	NoOutputHead bool
 }
 
 // DefaultGPUOverhead is reserved per discrete GPU for the runtime context.
+// llama.cpp b12803 on two RTX 3090s (Linux, CUDA 12.8) used 0.30 to 0.34 GiB
+// beyond its own buffers; desktops with a compositor on the card use more.
 const DefaultGPUOverhead = 512 << 20
 
-// OSReserve is the share of RAM left to the OS and other apps.
-const OSReserve = 0.08
+// OSReserve is the share of RAM left to the OS and other apps, and
+// MinOSReserve its floor (llama.cpp's own margin against free memory).
+const (
+	OSReserve    = 0.08
+	MinOSReserve = 1 << 30
+)
+
+// Overhead resolves a GPUOverhead setting: 0 is the default, a negative
+// value means none.
+func Overhead(v int64) int64 {
+	switch {
+	case v == 0:
+		return DefaultGPUOverhead
+	case v < 0:
+		return 0
+	}
+	return v
+}
+
+// RAMBudget is the RAM a model can use on a machine with ram bytes.
+func RAMBudget(ram int64) int64 {
+	if ram <= 0 {
+		return 0
+	}
+	return max(ram-max(int64(float64(ram)*OSReserve), MinOSReserve), 0)
+}
+
+// RAMFor is the smallest machine RAM whose budget holds used bytes.
+func RAMFor(used int64) int64 {
+	if used <= 0 {
+		return 0
+	}
+	return max(int64(float64(used)/(1-OSReserve)), used+MinOSReserve)
+}
 
 type parts struct {
 	embed, lookup, output, tiedOutput, denseNonLayer, expertsNonLayer int64
 	layerDense, layerExperts, layerKV                                 []int64
 	kvNonLayer                                                        int64
+	// extras go with the GPU whenever there is one: a vision tower or MTP
+	// head stored in the checkpoint, the projector and the draft model.
+	extras int64
+}
+
+// inFileExtras is the vision tower and the loaded part of the MTP / draft
+// layers stored in the model file itself.
+func inFileExtras(w *model.Weights) int64 {
+	return w.Groups[model.GroupVision].Bytes + w.Groups[model.GroupDraft].Bytes - w.Unloaded
 }
 
 func split(r Request) parts {
 	w := r.W
 	p := parts{
 		embed:  w.Groups[model.GroupEmbed].Bytes,
-		lookup: w.Groups[model.GroupLookup].Bytes,
+		lookup: w.Groups[model.GroupLookup].Bytes - w.LazyBytes, // the part held in RAM
 		output: w.Groups[model.GroupOutput].Bytes,
+		extras: inFileExtras(w) + r.MMProj + r.Draft,
 	}
-	if p.output == 0 && p.embed > 0 {
+	if p.output == 0 && p.embed > 0 && !r.NoOutputHead && !r.AllOnGPU {
 		// tied embeddings: llama.cpp duplicates token_embd as the output
 		// matrix on the GPU.
 		p.tiedOutput = p.embed
@@ -119,6 +187,10 @@ func split(r Request) parts {
 		sumKV += p.layerKV[i]
 	}
 	p.kvNonLayer = r.KV.TotalBytes - sumKV
+	if r.AllOnGPU {
+		p.denseNonLayer += p.embed + p.lookup
+		p.embed, p.lookup = 0, 0
+	}
 	return p
 }
 
@@ -130,30 +202,36 @@ func sum(v []int64) int64 {
 	return s
 }
 
+// resident is every weight byte that is held in memory.
+func resident(r Request) int64 { return r.W.Resident() + r.MMProj + r.Draft }
+
 // Place computes the placement.
 func Place(r Request) Plan {
 	p := split(r)
 	h := r.HW
 	pl := Plan{VRAMCap: h.VRAM, RAMCap: h.RAM, Unified: h.Unified, Layers: len(p.layerDense)}
-	weights := r.W.Total().Bytes + r.MMProj + r.Draft
-	draftVision := r.Draft + r.MMProj
 
 	switch {
 	case h.Unified:
-		placeUnified(&pl, r, p, weights)
+		placeUnified(&pl, r, p)
 	case h.VRAM <= 0:
-		placeCPU(&pl, r, p, weights)
+		placeCPU(&pl, r, "no GPU configured")
 	default:
-		overhead := r.GPUOverhead
-		if overhead == 0 {
-			overhead = DefaultGPUOverhead
-		}
-		placeDiscrete(&pl, r, p, draftVision, overhead)
+		placeDiscrete(&pl, r, p, Overhead(r.GPUOverhead))
 	}
-	if pl.Verdict == DoesNotFit && p.lookup > 0 && pl.ShortBy <= p.lookup {
+	if onDemand := r.W.LazyCapable - r.W.LazyBytes; pl.Verdict == DoesNotFit && onDemand > 0 && pl.ShortBy <= onDemand {
+		pl.Hints = append([]string{fmt.Sprintf(
+			"fits with llama.cpp's -lzm on: it then reads the %s of lookup tables from disk on demand (a few rows per token) instead of holding them in RAM",
+			hum(onDemand))}, pl.Hints...)
+	} else if pl.Verdict == DoesNotFit && p.lookup > 0 && pl.ShortBy <= p.lookup {
 		pl.Hints = append([]string{fmt.Sprintf(
 			"fits if the %s of lookup tables stay on SSD via mmap: they are read sparsely (a few rows per token), unlike dense weights",
 			hum(p.lookup))}, pl.Hints...)
+	}
+	if r.W.LazyBytes > 0 {
+		pl.Hints = append(pl.Hints, fmt.Sprintf(
+			"%s of lookup tables are read from disk on demand (llama.cpp's default for tables over 4 GiB) and take no RAM; keep the model on an SSD",
+			hum(r.W.LazyBytes)))
 	}
 	pl.VerdictS = pl.Verdict.String()
 	return pl
@@ -169,8 +247,8 @@ func weightItems(r Request, onGPU bool) []Item {
 		{"Attention & dense weights", g[model.GroupDense].Bytes + g[model.GroupOutput].Bytes},
 		{"Routed experts", g[model.GroupExperts].Bytes},
 		{"Token embeddings", g[model.GroupEmbed].Bytes},
-		{"Lookup tables (engram/PLE)", g[model.GroupLookup].Bytes},
-		{"Vision / draft extras", g[model.GroupVision].Bytes + g[model.GroupDraft].Bytes + r.MMProj + r.Draft},
+		{"Lookup tables (engram/PLE)", g[model.GroupLookup].Bytes - r.W.LazyBytes},
+		{"Vision / draft extras", inFileExtras(r.W) + r.MMProj + r.Draft},
 	}
 	var out []Item
 	for _, x := range groups {
@@ -186,24 +264,25 @@ func weightItems(r Request, onGPU bool) []Item {
 	return out
 }
 
-func placeCPU(pl *Plan, r Request, p parts, weights int64) {
+// placeCPU puts everything in system RAM; why says what rules the GPU out.
+func placeCPU(pl *Plan, r Request, why string) {
 	pl.Items = append(weightItems(r, false),
 		Item{"KV cache / state", 0, r.KV.TotalBytes},
 		Item{"Compute buffer", 0, r.Compute},
 	)
-	pl.RAMUsed = weights + r.KV.TotalBytes + r.Compute
-	pl.NGL = 0
-	pl.NCPUMoE = 0
-	budget := int64(float64(pl.RAMCap) * (1 - OSReserve))
+	pl.VRAMUsed = 0
+	pl.RAMUsed = resident(r) + r.KV.TotalBytes + r.Compute
+	pl.NGL, pl.NCPUMoE, pl.OutputOnGPU, pl.tiedGPU = 0, 0, false, 0
+	budget := RAMBudget(pl.RAMCap)
 	if pl.RAMCap > 0 && pl.RAMUsed > budget {
 		pl.Verdict = DoesNotFit
 		pl.ShortBy = pl.RAMUsed - budget
-		pl.Summary = fmt.Sprintf("Does not fit: needs %s more RAM (no GPU configured).", hum(pl.ShortBy))
+		pl.Summary = fmt.Sprintf("Does not fit: needs %s more RAM (%s).", short(pl.ShortBy), why)
 		pl.Hints = append(pl.Hints, "llama.cpp can still mmap weights from disk, but expect very slow generation")
 		return
 	}
 	pl.Verdict = FitsCPU
-	pl.Summary = "Runs on CPU from system RAM (no GPU configured)."
+	pl.Summary = fmt.Sprintf("Runs on CPU from system RAM (%s).", why)
 }
 
 // placeUnified handles Apple Silicon: one memory pool, with a GPU
@@ -211,18 +290,28 @@ func placeCPU(pl *Plan, r Request, p parts, weights int64) {
 // same rules as a discrete GPU (embeddings / lookup tables stay CPU-side,
 // then experts or layers are offloaded once the working-set limit is hit);
 // every byte, GPU or CPU side, comes out of the same RAM.
-func placeUnified(pl *Plan, r Request, p parts, weights int64) {
-	total := weights + r.KV.TotalBytes + r.Compute
-	pool := int64(float64(pl.RAMCap) * (1 - OSReserve))
-	placeDiscrete(pl, r, p, r.Draft+r.MMProj, 0)
-	gpuAll := total - p.embed - p.lookup // working set if everything else ran on the GPU
-	pl.RAMUsed = pl.VRAMUsed + pl.RAMUsed
+func placeUnified(pl *Plan, r Request, p parts) {
+	total := resident(r) + r.KV.TotalBytes + r.Compute
+	pool := RAMBudget(pl.RAMCap)
+	placeDiscrete(pl, r, p, 0)
+	gpuAll := total - p.embed - p.lookup + p.tiedOutput // working set if everything else ran on the GPU
+	// Metal wraps the mmapped file, so tied embeddings used as the output
+	// matrix are the same pages as the CPU-side token embeddings: they count
+	// towards the GPU working set but only once towards RAM.
+	pl.RAMUsed = pl.VRAMUsed + pl.RAMUsed - pl.tiedGPU
+	if pl.tiedGPU > 0 {
+		for i := range pl.Items {
+			if pl.Items[i].Name == "Token embeddings" {
+				pl.Items[i].Name = "Token embeddings (shared with the output head)"
+				pl.Items[i].CPU = 0
+			}
+		}
+	}
 	pl.Hints = nil
-	if total > pool {
+	if pl.RAMUsed > pool {
 		pl.Verdict = DoesNotFit
-		pl.ShortBy = total - pool
-		pl.RAMUsed = total
-		pl.Summary = fmt.Sprintf("Does not fit: needs %s more unified memory.", hum(pl.ShortBy))
+		pl.ShortBy = pl.RAMUsed - pool
+		pl.Summary = fmt.Sprintf("Does not fit: needs %s more unified memory.", short(pl.ShortBy))
 		pl.Hints = append(pl.Hints, "llama.cpp can mmap weights from SSD beyond RAM, but generation will be extremely slow")
 		return
 	}
@@ -257,10 +346,24 @@ func layersFromEnd(dense, experts, kv []int64, budget int64) int {
 	return n
 }
 
-func placeDiscrete(pl *Plan, r Request, p parts, draftVision, overhead int64) {
+func placeDiscrete(pl *Plan, r Request, p parts, overhead int64) {
 	gpus := int64(max(r.HW.GPUs, 1))
 	budget := pl.VRAMCap - overhead*gpus
-	ramBudget := int64(float64(pl.RAMCap) * (1 - OSReserve))
+	compute := r.Compute // already sized for the number of GPUs (estimate.Compute)
+	hasMoE := r.W.HasExperts()
+	n := len(p.layerDense)
+	if gpus > 1 && n > 0 {
+		// A layer cannot straddle cards, so some VRAM at the end of each is
+		// lost. llama.cpp's own allowance when it fits a model on nd devices
+		// is (nd + 1) x one layer / 2, or / 6 for MoE models, whose expert
+		// tensors it can place one by one (common/fit.cpp).
+		div := int64(2)
+		if hasMoE {
+			div = 6
+		}
+		budget -= (gpus + 1) * ((sum(p.layerDense) + sum(p.layerExperts)) / int64(n)) / div
+	}
+	ramBudget := RAMBudget(pl.RAMCap)
 
 	// Always CPU: input embeddings and big lookup tables (engram, PLE).
 	cpuItems := []Item{}
@@ -271,23 +374,22 @@ func placeDiscrete(pl *Plan, r Request, p parts, draftVision, overhead int64) {
 		cpuItems = append(cpuItems, Item{"Lookup tables (engram/PLE)", 0, p.lookup})
 	}
 	cpuFixed := p.embed + p.lookup
+	inRAM := ""
+	if cpuFixed > 0 {
+		inRAM = " (embeddings / lookup tables stay in RAM)"
+	}
 
 	kvTotal := r.KV.TotalBytes
 	layerD := sum(p.layerDense)
 	outputGPU := p.output + p.tiedOutput
-	mustGPU := r.Compute + outputGPU + p.denseNonLayer + draftVision + kvTotal
-	hasMoE := r.W.HasExperts()
-
-	gpuItemsBase := []Item{
-		{"Attention & dense weights", layerD + p.denseNonLayer, 0},
-		{"Output head", outputGPU, 0},
-		{"KV cache / state", kvTotal, 0},
-		{"Compute buffer", r.Compute, 0},
-	}
-	if draftVision > 0 {
-		gpuItemsBase = append(gpuItemsBase, Item{"Vision / draft extras", draftVision, 0})
-	}
+	mustGPU := compute + outputGPU + p.denseNonLayer + p.extras + kvTotal
 	overheadItem := Item{"GPU runtime overhead", overhead * gpus, 0}
+	extrasItem := func(items []Item) []Item {
+		if p.extras > 0 {
+			items = append(items, Item{"Vision / draft extras", p.extras, 0})
+		}
+		return items
+	}
 
 	if hasMoE && mustGPU+layerD <= budget {
 		// Experts offload (llama.cpp --n-cpu-moe N: experts of the first N
@@ -310,17 +412,22 @@ func placeDiscrete(pl *Plan, r Request, p parts, draftVision, overhead int64) {
 		expTotal := r.W.Groups[model.GroupExperts].Bytes
 		expCPU := expTotal - expGPU
 		pl.NGL = pl.Layers
+		pl.OutputOnGPU = true
+		pl.tiedGPU = p.tiedOutput
 		pl.NCPUMoE = len(p.layerExperts) - onGPU
-		pl.Items = append(gpuItemsBase, Item{"Routed experts", expGPU, expCPU}, overheadItem)
+		pl.Items = extrasItem([]Item{
+			{"Attention & dense weights", layerD + p.denseNonLayer, 0},
+			{"Output head", outputGPU, 0},
+			{"KV cache / state", kvTotal, 0},
+			{"Compute buffer", compute, when(expCPU > 0, r.Compute)}, // the CPU runs the experts left in RAM
+		})
+		pl.Items = append(pl.Items, Item{"Routed experts", expGPU, expCPU}, overheadItem)
 		pl.Items = append(pl.Items, cpuItems...)
 		pl.VRAMUsed = mustGPU + layerD + expGPU + overhead*gpus
-		pl.RAMUsed = cpuFixed + expCPU
+		pl.RAMUsed = cpuFixed + expCPU + when(expCPU > 0, r.Compute)
 		if expCPU == 0 {
 			pl.Verdict = FitsGPU
-			pl.Summary = "All layers fit on the GPU."
-			if cpuFixed > 0 {
-				pl.Summary = "All layers fit on the GPU (embeddings / lookup tables stay in RAM)."
-			}
+			pl.Summary = "All layers fit on the GPU" + inRAM + "."
 		} else {
 			pl.Verdict = FitsOffload
 			pl.Summary = fmt.Sprintf("Attention + %d/%d expert layers on GPU; experts of %d layers in RAM.", onGPU, len(p.layerExperts), pl.NCPUMoE)
@@ -330,54 +437,76 @@ func placeDiscrete(pl *Plan, r Request, p parts, draftVision, overhead int64) {
 		return
 	}
 
-	// Layer offload (llama.cpp -ngl N: the last N layers go to the GPU).
-	base := r.Compute + draftVision
-	ngl := layersFromEnd(p.layerDense, p.layerExperts, p.layerKV, budget-base)
-	n := len(p.layerDense)
+	// Layer offload. llama.cpp's -ngl N puts the output layer and then the
+	// last N-1 blocks on the GPU (i_gpu_start = n_layer + 1 - n_gpu_layers).
+	// A MoE model lands here when its attention and KV alone exceed VRAM:
+	// every expert then stays in RAM (--n-cpu-moe) and whole layers of the
+	// rest are offloaded.
+	gpuExperts, expertsOther := p.layerExperts, p.expertsNonLayer
+	if hasMoE {
+		gpuExperts, expertsOther = make([]int64, n), 0
+	}
+	base := compute + p.extras
+	if base > budget {
+		placeCPU(pl, r, "the GPU cannot hold even the compute buffer")
+		return
+	}
+	outGPU := outputGPU + p.denseNonLayer + expertsOther + p.kvNonLayer
+	outputOnGPU := base+outGPU <= budget
+	ngl := 0
+	if outputOnGPU {
+		ngl = layersFromEnd(p.layerDense, gpuExperts, p.layerKV, budget-base-outGPU)
+	}
 	gpuLayers := int64(0)
 	gpuKV := int64(0)
 	for i := n - ngl; i < n; i++ {
-		gpuLayers += p.layerDense[i] + p.layerExperts[i]
+		gpuLayers += p.layerDense[i] + gpuExperts[i]
 		gpuKV += p.layerKV[i]
 	}
-	allLayers := ngl == n
-	outputOnGPU := allLayers && base+gpuLayers+gpuKV+outputGPU+p.denseNonLayer+p.expertsNonLayer+p.kvNonLayer <= budget
+	allOnGPU := outputOnGPU && ngl == n && !hasMoE
 	gpuUsed := base + gpuLayers + gpuKV + overhead*gpus
 	cpuLayers := sum(p.layerDense) + sum(p.layerExperts) - gpuLayers
 	cpuKV := kvTotal - gpuKV
 	cpuOther := p.denseNonLayer + p.expertsNonLayer
 	if outputOnGPU {
-		gpuUsed += outputGPU + p.denseNonLayer + p.expertsNonLayer + p.kvNonLayer
+		gpuUsed += outGPU
 		cpuKV -= p.kvNonLayer
-		cpuOther = 0
+		cpuOther = p.expertsNonLayer - expertsOther
+		pl.tiedGPU = p.tiedOutput
 	} else {
 		cpuOther += p.output // output head stays on CPU (no tied duplicate needed)
 	}
 	pl.NGL = ngl
+	pl.OutputOnGPU = outputOnGPU
+	if hasMoE {
+		pl.NCPUMoE = n
+	}
 	pl.VRAMUsed = gpuUsed
 	pl.RAMUsed = cpuFixed + cpuLayers + cpuKV + cpuOther
-	if !outputOnGPU {
+	if !allOnGPU {
 		pl.RAMUsed += r.Compute // CPU backend needs its own compute buffer
 	}
-	pl.Items = []Item{
+	pl.Items = extrasItem([]Item{
 		{"Layer weights", gpuLayers, cpuLayers},
-		{"Output head & other", when(outputOnGPU, outputGPU+p.denseNonLayer+p.expertsNonLayer), cpuOther},
+		{"Output head & other", when(outputOnGPU, outGPU-p.kvNonLayer), cpuOther},
 		{"KV cache / state", gpuKV + when(outputOnGPU, p.kvNonLayer), cpuKV},
-		{"Compute buffer", r.Compute, when(!outputOnGPU, r.Compute)},
-	}
-	if draftVision > 0 {
-		pl.Items = append(pl.Items, Item{"Vision / draft extras", draftVision, 0})
-	}
+		{"Compute buffer", compute, when(!allOnGPU, r.Compute)},
+	})
 	pl.Items = append(pl.Items, overheadItem)
 	pl.Items = append(pl.Items, cpuItems...)
 	switch {
-	case outputOnGPU:
+	case allOnGPU:
 		pl.Verdict = FitsGPU
-		pl.NGL = n
-		pl.Summary = "All layers fit on the GPU."
-	case ngl == 0:
+		pl.Summary = "All layers fit on the GPU" + inRAM + "."
+	case !outputOnGPU:
 		pl.Verdict = FitsOffload
 		pl.Summary = "Not even one layer fits in VRAM; the model runs from RAM (GPU only speeds up prompt processing)."
+	case hasMoE:
+		pl.Verdict = FitsOffload
+		pl.Summary = fmt.Sprintf("Attention of %d/%d layers on GPU; all experts and the other layers in RAM.", ngl, n)
+	case ngl == 0:
+		pl.Verdict = FitsOffload
+		pl.Summary = fmt.Sprintf("Only the output head fits in VRAM; all %d layers run from RAM.", n)
 	default:
 		pl.Verdict = FitsOffload
 		pl.Summary = fmt.Sprintf("%d/%d layers on GPU, the rest in RAM.", ngl, n)
@@ -399,22 +528,27 @@ func spillToGPU(pl *Plan, p parts, budget, overheadAll, ramBudget int64) {
 		return
 	}
 	free := budget - (pl.VRAMUsed - overheadAll)
-	move := func(name string, b int64, flag *bool) {
-		if b == 0 || pl.RAMUsed <= ramBudget || b > free {
+	// cost is the VRAM the move takes, b the RAM it frees.
+	move := func(name string, b, cost int64, flag *bool) {
+		if b == 0 || pl.RAMUsed <= ramBudget || cost > free {
 			return
 		}
 		for i := range pl.Items {
 			if pl.Items[i].Name == name {
-				pl.Items[i].GPU, pl.Items[i].CPU = pl.Items[i].GPU+b, pl.Items[i].CPU-b
+				pl.Items[i].GPU, pl.Items[i].CPU = pl.Items[i].GPU+cost, pl.Items[i].CPU-b
 			}
 		}
-		pl.VRAMUsed += b
+		pl.VRAMUsed += cost
 		pl.RAMUsed -= b
-		free -= b
+		free -= cost
 		*flag = true
 	}
-	move("Lookup tables (engram/PLE)", p.lookup, &pl.LookupOnGPU)
-	move("Token embeddings", p.embed, &pl.EmbedOnGPU)
+	move("Lookup tables (engram/PLE)", p.lookup, p.lookup, &pl.LookupOnGPU)
+	embedCost := p.embed
+	if pl.tiedGPU > 0 {
+		embedCost = 0 // the output matrix already on the GPU is that tensor
+	}
+	move("Token embeddings", p.embed, embedCost, &pl.EmbedOnGPU)
 	if pl.LookupOnGPU || pl.EmbedOnGPU {
 		what := "lookup tables"
 		switch {
@@ -440,11 +574,20 @@ func finishRAM(pl *Plan, ramBudget int64) {
 	if pl.RAMCap > 0 && pl.RAMUsed > ramBudget {
 		pl.Verdict = DoesNotFit
 		pl.ShortBy = pl.RAMUsed - ramBudget
-		pl.Summary = fmt.Sprintf("Does not fit: GPU full and RAM short by %s.", hum(pl.ShortBy))
+		pl.Summary = fmt.Sprintf("Does not fit: GPU full and RAM short by %s.", short(pl.ShortBy))
 		pl.Hints = append(pl.Hints, "llama.cpp can mmap weights from disk beyond RAM, but generation will be extremely slow")
 	}
 }
 
 func hum(b int64) string {
 	return fmt.Sprintf("%.1f GiB", float64(b)/float64(hw.GB))
+}
+
+// short formats a shortfall, rounded up so that a small one never reads as
+// "0.0 GiB" (or as MiB below 0.1 GiB).
+func short(b int64) string {
+	if b < hw.GB/10 {
+		return fmt.Sprintf("%d MiB", (b+(1<<20)-1)>>20)
+	}
+	return fmt.Sprintf("%.1f GiB", math.Ceil(float64(b)/float64(hw.GB)*10)/10)
 }

@@ -36,6 +36,7 @@ type Tier struct {
 // GPUOption is a card count that runs the configuration fully on GPU.
 type GPUOption struct {
 	Card   string `json:"card"`
+	GB     int    `json:"nominal_gb"` // the size the card is sold as
 	PerGPU int64  `json:"vram_per_gpu_bytes"`
 	Count  int    `json:"count"`
 	RAM    int64  `json:"ram_bytes"`
@@ -55,23 +56,26 @@ type UnifiedTier struct {
 // Card is a GPU model offered as an example.
 type Card struct {
 	Name string
-	GiB  float64
+	GB   int   // the size it is sold as
+	MiB  int64 // what nvidia-smi reports as its total (the smaller card of a pair)
 }
 
-// Cards are common GPUs, by nominal memory.
+// Cards are common GPUs. Their usable memory is a little below the nominal
+// size; an L40S or A40 has 45 GiB, not 48.
 var Cards = []Card{
-	{"8 GB (RTX 4060 / 3070)", 8},
-	{"12 GB (RTX 3060 / 4070)", 12},
-	{"16 GB (RTX 4080 / 5080)", 16},
-	{"24 GB (RTX 3090 / 4090)", 24},
-	{"32 GB (RTX 5090)", 32},
-	{"48 GB (RTX A6000 / L40S)", 48},
-	{"80 GB (A100 / H100)", 80},
-	{"96 GB (RTX PRO 6000)", 96},
-	{"141 GB (H200)", 141},
-	{"180 GB (B200)", 180},
-	{"192 GB (MI300X)", 192},
-	{"288 GB (B300 / MI355X)", 288},
+	{"8 GB (RTX 4060 / 3070)", 8, 8188},
+	{"12 GB (RTX 3060 / 4070)", 12, 12282},
+	{"16 GB (RTX 4080 / 5080)", 16, 16303},
+	{"24 GB (RTX 3090 / 4090)", 24, 24564},
+	{"32 GB (RTX 5090)", 32, 32607},
+	{"48 GB (L40S / A40)", 48, 46068},
+	{"48 GB (RTX A6000)", 48, 49140},
+	{"80 GB (A100 / H100)", 80, 81559},
+	{"96 GB (RTX PRO 6000)", 96, 97887},
+	{"141 GB (H200)", 141, 143771},
+	{"180 GB (B200)", 180, 183359},
+	{"192 GB (MI300X)", 192, 196608},
+	{"288 GB (B300 / MI355X)", 288, 294912},
 }
 
 // MaxGPUs is the largest card count considered (one node).
@@ -102,12 +106,9 @@ func minSpecs(in Input, s Settings, w *model.Weights, kv estimate.KV, compute in
 	}
 	// Upper bound for every search: all bytes, with a tied output head
 	// duplicated, plus overhead.
-	total := w.Total().Bytes + in.extraBytes(s.MMProj) + in.extraBytes(s.Draft) + kv.TotalBytes + compute
-	overhead := s.GPUOverhead
-	if overhead == 0 {
-		overhead = planner.DefaultGPUOverhead
-	}
-	hi := 2*total + overhead*MaxGPUs + hw.GB
+	total := w.Resident() + in.extraBytes(s.MMProj) + in.draftBytes(s) + kv.TotalBytes + compute
+	// ... and the multi-GPU compute buffers and split allowance.
+	hi := 4*total + planner.Overhead(s.GPUOverhead)*MaxGPUs + 16*hw.GB
 
 	var ms MinSpec
 	fullGPU := func(p planner.Plan) bool { return p.Verdict == planner.FitsGPU }
@@ -122,10 +123,10 @@ func minSpecs(in Input, s Settings, w *model.Weights, kv estimate.KV, compute in
 		}
 	}
 	for _, c := range Cards {
-		per := int64(c.GiB * hw.GB)
+		per := c.MiB * mib
 		for n := 1; n <= MaxGPUs; n++ {
 			if p := discrete(per*int64(n), n); fullGPU(p) {
-				ms.GPUOptions = append(ms.GPUOptions, GPUOption{Card: c.Name, PerGPU: per, Count: n, RAM: ramFor(p.RAMUsed)})
+				ms.GPUOptions = append(ms.GPUOptions, GPUOption{Card: c.Name, GB: c.GB, PerGPU: per, Count: n, RAM: ramFor(p.RAMUsed)})
 				break
 			}
 		}
@@ -138,7 +139,7 @@ func minSpecs(in Input, s Settings, w *model.Weights, kv estimate.KV, compute in
 	// Raised limit: the working set may grow to the pool minus 2 GiB of
 	// headroom (the planner's iogpu.wired_limit_mb hint uses the same margin).
 	raised := func(ram int64) planner.Plan {
-		limit := max(int64(float64(ram)*(1-planner.OSReserve))-2*hw.GB, hw.MetalBudget(ram))
+		limit := max(planner.RAMBudget(ram)-2*hw.GB, hw.MetalBudget(ram))
 		return planOn(hw.Hardware{Unified: true, GPUs: 1, RAM: ram, VRAM: limit})
 	}
 	if r := searchMin(hi*2, func(b int64) bool { return fullGPU(raised(b)) }); r > 0 && r < ms.Unified.RAM {
@@ -155,13 +156,13 @@ func minSpecs(in Input, s Settings, w *model.Weights, kv estimate.KV, compute in
 	return ms
 }
 
-// ramFor is the system RAM needed for used bytes after the OS reserve,
+// ramFor is the system RAM needed for used bytes once the OS has its share,
 // rounded up to a whole MiB.
 func ramFor(used int64) int64 {
 	if used <= 0 {
 		return 0
 	}
-	return roundUpMiB(int64(float64(used) / (1 - planner.OSReserve)))
+	return roundUpMiB(planner.RAMFor(used))
 }
 
 func roundUpMiB(b int64) int64 { return (b + mib - 1) / mib * mib }

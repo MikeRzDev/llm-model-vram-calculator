@@ -45,10 +45,21 @@ func Detect() Hardware {
 			h.GPUs = 1
 			brand, _ := run("sysctl", "-n", "machdep.cpu.brand_string")
 			h.GPUName = brand
+			if v, err := run("sw_vers", "-productVersion"); err == nil {
+				major, _ := strconv.Atoi(strings.SplitN(v, ".", 2)[0])
+				legacyMetal = major > 0 && major < 26
+			}
 			h.VRAM = MetalBudget(h.RAM)
+			// Ask Metal itself: the rule has changed between macOS releases.
+			if s, err := run("osascript", "-l", "JavaScript", "-e",
+				`ObjC.import("Metal"); $.MTLCreateSystemDefaultDevice().recommendedMaxWorkingSetSize`); err == nil {
+				if v, _ := strconv.ParseInt(s, 10, 64); v > 0 && v <= h.RAM {
+					h.VRAM = v
+				}
+			}
 			if s, err := run("sysctl", "-n", "iogpu.wired_limit_mb"); err == nil {
 				if mb, _ := strconv.ParseInt(s, 10, 64); mb > 0 {
-					h.VRAM = mb << 20
+					h.VRAM = mb << 20 // raised by the user
 				}
 			}
 		}
@@ -63,13 +74,60 @@ func Detect() Hardware {
 	return h
 }
 
-// MetalBudget is the default GPU working-set limit macOS grants on Apple
-// Silicon (~2/3 of RAM up to 36 GB, ~3/4 above).
-func MetalBudget(ram int64) int64 {
-	if ram <= 36*GB {
-		return ram * 2 / 3
+// legacyMetal is set by Detect on a Mac running macOS 15 or earlier.
+var legacyMetal bool
+
+// metalPage is the granularity of the limit (one 16 KiB page).
+const metalPage = 16384
+
+// metalShare is the share of RAM that macOS 26 and later grant the GPU by
+// default, read from recommendedMaxWorkingSetSize in logs of 8 GB to 512 GB
+// machines: 2/3 below 16 GB, rising in steps to 29/32 at 512 GB.
+func metalShare(ram int64) (num, den int64) {
+	switch {
+	case ram < 16*GB:
+		return 2, 3
+	case ram < 32*GB:
+		return 37, 50 // 0.74
+	case ram < 64*GB:
+		return 39, 50 // 0.78
+	case ram < 128*GB:
+		return 81, 100
+	case ram < 256*GB:
+		return 21, 25 // 0.84
+	case ram < 512*GB:
+		return 87, 100
 	}
-	return ram * 3 / 4
+	return 29, 32 // 0.90625
+}
+
+// MetalBudget is the default GPU working-set limit of an Apple Silicon Mac
+// with ram bytes of memory (Metal's recommendedMaxWorkingSetSize). On this
+// machine it follows the installed macOS; elsewhere it is the rule of macOS
+// 26 and later.
+func MetalBudget(ram int64) int64 {
+	if legacyMetal {
+		return MetalBudgetLegacy(ram)
+	}
+	num, den := metalShare(ram)
+	return (ram/metalPage*num + den - 1) / den * metalPage
+}
+
+// MetalBudgetLegacy is the rule of macOS 15 and earlier: 2/3 of RAM below
+// 36 GB, 3/4 from 36 GB up.
+func MetalBudgetLegacy(ram int64) int64 {
+	num, den := int64(2), int64(3)
+	if ram >= 36*GB {
+		num, den = 3, 4
+	}
+	return (ram/metalPage*num + den - 1) / den * metalPage
+}
+
+// IsDefaultMetalBudget reports whether vram is a default limit for ram, as
+// opposed to one the user set.
+func IsDefaultMetalBudget(ram, vram int64) bool {
+	num, den := metalShare(ram)
+	return vram == MetalBudget(ram) || vram == MetalBudgetLegacy(ram) || vram == (ram/metalPage*num+den-1)/den*metalPage
 }
 
 func linuxMemTotal() int64 {

@@ -236,8 +236,17 @@ func (m appModel) viewBreakdown(width int) string {
 		kvName += " ≈"
 	}
 	row(kvName, "", report.Bytes(r.KV.TotalBytes), plain)
+	if r.DraftContext > 0 {
+		row("Draft model KV + compute", "", report.Bytes(r.DraftContext), plain)
+	}
 	row("Compute buffer (est.)", "", report.Bytes(r.Compute), plain)
-	row("Total", "", report.Bytes(r.Total), styleBold.Foreground(colAccent))
+	if r.LazyBytes > 0 {
+		row("Lookup tables read from disk on demand", "", "-"+report.Bytes(r.LazyBytes), plain)
+	}
+	if r.UnloadedBytes > 0 {
+		row("MTP layers not loaded by default", "", "-"+report.Bytes(r.UnloadedBytes), plain)
+	}
+	row("Total in memory", "", report.Bytes(r.Total), styleBold.Foreground(colAccent))
 	b.WriteString(styleDim.Render(shorten("KV: "+r.KV.Method, width)))
 	for _, n := range r.KV.Notes {
 		b.WriteString("\n" + styleDim.Render(shorten("  · "+n, width)))
@@ -426,7 +435,7 @@ func (m appModel) viewMinSpecs(width int) string {
 			b.WriteString(lab + ln + "\n")
 		}
 	}
-	b.WriteString("\n" + styleDim.Render(fmt.Sprintf("RAM leaves %.0f%% for the OS · multi-GPU assumes an even split · m back to fit",
+	b.WriteString("\n" + styleDim.Render(fmt.Sprintf("RAM leaves %.0f%% (at least 1 GiB) for the OS · multi-GPU counts a compute buffer and split allowance per card · m back to fit",
 		planner.OSReserve*100)))
 	return b.String()
 }
@@ -553,10 +562,12 @@ func (m appModel) viewHelp() string {
 		"",
 		styleBold.Render("How it is computed"),
 		"Weights: exact tensor sizes from safetensors / GGUF headers (range requests).",
-		"KV cache: from layer count, KV heads × head dim (or MLA latent, sliding windows,",
-		"  recurrent state, DeepSeek-V4 compressed KV) × context × parallel × cache type.",
-		"Compute buffer: heuristic (ubatch × (vocab + hidden)), assumes flash attention.",
-		fmt.Sprintf("Placement mirrors llama.cpp: embeddings/lookup tables in RAM, KV + attention on GPU,\n  then experts (--n-cpu-moe) or whole layers (-ngl). %.1f GiB/GPU runtime overhead reserved.", float64(max(m.settings.GPUOverhead, planner.DefaultGPUOverhead))/hw.GB),
+		"KV cache: from layer count, KV heads × head dim (or MLA keys, sliding windows,",
+		"  recurrent state, indexer keys, DeepSeek-V4 compressed KV) × context × parallel × cache type,",
+		"  laid out as llama.cpp allocates it with -np given.",
+		"Compute buffer: heuristic (ubatch × layer width, plus attention masks), fitted to llama-server",
+		"  logs; assumes flash attention. Layers split over several GPUs need one per GPU.",
+		fmt.Sprintf("Placement mirrors llama.cpp: embeddings/lookup tables in RAM, KV + attention on GPU,\n  then experts (--n-cpu-moe) or whole layers (-ngl, which counts the output head). %.1f GiB/GPU runtime overhead reserved.", float64(planner.Overhead(m.settings.GPUOverhead))/hw.GB),
 	}
 	return styleBox.Width(max(m.width-4, 40)).Render(strings.Join(lines, "\n"))
 }

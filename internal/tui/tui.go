@@ -151,7 +151,7 @@ func Run(cfg Config) error {
 	if cfg.Setup {
 		m.openSetup("")
 	}
-	m.vramAuto = cfg.Settings.HW.Unified && cfg.Settings.HW.VRAM == hw.MetalBudget(cfg.Settings.HW.RAM)
+	m.vramAuto = cfg.Settings.HW.Unified && hw.IsDefaultMetalBudget(cfg.Settings.HW.RAM, cfg.Settings.HW.VRAM)
 	if cfg.Settings.Quant != nil {
 		for i, p := range estimate.QuantPresets {
 			if p.Name == cfg.Settings.Quant.Name {
@@ -245,6 +245,13 @@ func (m *appModel) startLoad(idx int) tea.Cmd {
 			default:
 			}
 		})
+		if err == nil {
+			// Draft models keep their own KV cache: read their headers too
+			// (small files, read once per repo) so it can be sized.
+			for _, e := range repo.ExtrasOf(source.ExtraDraft) {
+				_, _ = repo.LoadExtraArch(ctx, e)
+			}
+		}
 		ch <- loadedMsg{v, err}
 	}()
 	return tea.Batch(listen(ch), m.spin.Tick)

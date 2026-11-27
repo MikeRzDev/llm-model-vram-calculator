@@ -46,6 +46,13 @@ var ggmlTypes = map[GGMLType]typeInfo{
 	34: {"TQ1_0", 256, 54},
 	35: {"TQ2_0", 256, 66},
 	39: {"MXFP4", 32, 17},
+	40: {"NVFP4", 64, 36},
+	41: {"Q1_0", 128, 18},
+	42: {"Q2_0", 64, 18},
+	// F8_E4M3 is one byte per element in ggml. Files in the wild also store
+	// it with a scale per 32 elements; sizeTensors takes the real size from
+	// the tensor offsets, so this entry is only the fallback.
+	43: {"F8_E4M3", 1, 1},
 }
 
 // String returns the ggml type name.
@@ -76,7 +83,7 @@ func FileTypeName(ft int64) string {
 		16: "Q5_K_S", 17: "Q5_K_M", 18: "Q6_K", 19: "IQ2_XXS", 20: "IQ2_XS", 21: "Q2_K_S",
 		22: "IQ3_XS", 23: "IQ3_XXS", 24: "IQ1_S", 25: "IQ4_NL", 26: "IQ3_S", 27: "IQ3_M",
 		28: "IQ2_S", 29: "IQ2_M", 30: "IQ4_XS", 31: "IQ1_M", 32: "BF16", 36: "TQ1_0",
-		37: "TQ2_0", 38: "MXFP4_MOE",
+		37: "TQ2_0", 38: "MXFP4_MOE", 39: "NVFP4", 40: "Q1_0", 41: "Q2_0", 42: "F8_E4M3",
 	}
 	if n, ok := names[ft]; ok {
 		return n

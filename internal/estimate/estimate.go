@@ -15,7 +15,8 @@ type KVType struct {
 	Bytes float64 // bytes per element
 }
 
-// KVTypes are the llama.cpp cache types (-ctk/-ctv), plus fp8 for vLLM.
+// KVTypes are the llama.cpp cache types (-ctk/-ctv). fp8 is vLLM's name
+// for the one llama.cpp calls f8_e4m3.
 var KVTypes = []KVType{
 	{"f16", 2},
 	{"bf16", 2},
@@ -26,6 +27,7 @@ var KVTypes = []KVType{
 	{"q5_0", 22.0 / 32},
 	{"q4_1", 20.0 / 32},
 	{"q4_0", 18.0 / 32},
+	{"iq4_nl", 18.0 / 32},
 }
 
 // CycleKVTypes are the ones offered by the TUI selector.
@@ -34,8 +36,11 @@ var CycleKVTypes = []string{"f16", "q8_0", "q4_0", "fp8"}
 // LookupKVType finds a KV type by name.
 func LookupKVType(name string) (KVType, error) {
 	n := strings.ToLower(strings.TrimSpace(name))
-	if n == "fp16" {
+	switch n {
+	case "fp16":
 		n = "f16"
+	case "f8_e4m3", "f8":
+		n = "fp8"
 	}
 	for _, t := range KVTypes {
 		if t.Name == n {
@@ -55,6 +60,7 @@ type Options struct {
 	Parallel                int     // concurrent sequences (llama.cpp --parallel / batch size)
 	KVType                  KVType  // cache element type
 	UBatch                  int     // physical batch size (llama.cpp -ub), default 512
+	GPUs                    int     // GPUs the layers are split over (0 or 1 = one device)
 	KVBytesPerTokenOverride float64 // manual override (per token, all layers), 0 = off
 }
 
@@ -91,7 +97,7 @@ func EstimateKV(a *model.Arch, o Options) KV {
 		kv.PerLayer = spread(tot, a.Layers)
 		return kv
 	}
-	if len(a.CompressRatios) > 0 && len(a.KVSourceLayers) > 0 {
+	if a.DSV4 && len(a.CompressRatios) > 0 {
 		return deepseekV4KV(a, o)
 	}
 	return genericKV(a, o)
@@ -109,16 +115,37 @@ func spread(total int64, n int) []int64 {
 	return out
 }
 
+// cellPad is the multiple llama.cpp rounds the context and the sliding-window
+// cache up to (llama-context.cpp, llama-kv-cache-iswa.cpp).
+const cellPad = 256
+
+func padCells(n int64) int64 { return (n + cellPad - 1) / cellPad * cellPad }
+
+// swaCells is the size, per sequence, of the cache of a sliding-window
+// layer: n_swa + n_ubatch cells, never more than the context. This is the
+// layout with one KV stream per sequence, which is what an explicit
+// llama-server -np gives (calc.command always passes it).
+func swaCells(a *model.Arch, o Options) int64 {
+	return padCells(min(padCells(int64(o.Context)), int64(a.Window)+int64(o.UBatch)))
+}
+
 func genericKV(a *model.Arch, o Options) KV {
 	kv := KV{}
-	ctxTok := int64(o.Context) * int64(o.Parallel)
+	ctxSeq := padCells(int64(o.Context))
+	par := int64(o.Parallel)
+	ctxTok := ctxSeq * par
 	n := a.Layers
 	if n <= 0 {
 		kv.Method = "unknown (no layer count)"
 		kv.Approx = true
 		return kv
 	}
-	mla := a.KVLoraRank > 0
+	if a.NoCache {
+		kv.Method = "none (encoder model: nothing is cached between calls)"
+		kv.PerLayer = make([]int64, n)
+		return kv
+	}
+	mla := a.KOnly || a.KVLoraRank > 0
 	switch {
 	case mla:
 		kv.Method = "MLA (compressed latent KV)"
@@ -130,7 +157,7 @@ func genericKV(a *model.Arch, o Options) KV {
 		kv.Method = "MHA"
 	}
 	kv.PerLayer = make([]int64, n)
-	var swaLayers, recLayers, noneLayers int
+	var swaLayers, recLayers, noneLayers, indexLayers int
 	for i := 0; i < n; i++ {
 		kind := model.LayerFull
 		if a.LayerKinds != nil && i < len(a.LayerKinds) {
@@ -140,14 +167,27 @@ func genericKV(a *model.Arch, o Options) KV {
 			kind = model.LayerNone
 		}
 		var elems int64 // elements per token for this layer
-		if mla {
+		if mla && !a.KOnly {
 			elems = int64(a.KVLoraRank + a.QKRopeDim)
 		} else {
 			kvh := a.KVHeads
 			if a.KVHeadsPer != nil && i < len(a.KVHeadsPer) {
 				kvh = a.KVHeadsPer[i]
 			}
-			elems = int64(kvh) * int64(a.HeadDimK+a.HeadDimV)
+			dk, dv := a.HeadDimK, a.HeadDimV
+			if a.KOnly {
+				dv = 0 // llama.cpp's MLA cache keeps the keys only
+			}
+			if kind == model.LayerSliding {
+				// Gemma 4 uses narrower heads in its sliding-window layers.
+				if a.HeadDimKSWA > 0 {
+					dk = a.HeadDimKSWA
+				}
+				if a.HeadDimVSWA > 0 && !a.KOnly {
+					dv = a.HeadDimVSWA
+				}
+			}
+			elems = int64(kvh) * int64(dk+dv)
 		}
 		var b float64
 		switch kind {
@@ -156,12 +196,7 @@ func genericKV(a *model.Arch, o Options) KV {
 			kv.BytesPerToken += float64(elems) * o.KVType.Bytes
 		case model.LayerSliding:
 			swaLayers++
-			// llama.cpp sizes SWA caches as n_swa*n_seq + n_ubatch
-			tok := int64(a.Window)*int64(o.Parallel) + int64(o.UBatch)
-			if tok > ctxTok {
-				tok = ctxTok
-			}
-			b = float64(elems) * o.KVType.Bytes * float64(tok)
+			b = float64(elems) * o.KVType.Bytes * float64(swaCells(a, o)*par)
 			kv.FixedBytes += int64(b)
 		case model.LayerRecurrent:
 			recLayers++
@@ -169,6 +204,18 @@ func genericKV(a *model.Arch, o Options) KV {
 			kv.FixedBytes += int64(b)
 		case model.LayerNone:
 			noneLayers++
+		}
+		if a.StateEveryLayer && kind != model.LayerRecurrent {
+			st := float64(a.RecurrentStateBytes) * float64(par)
+			b += st
+			kv.FixedBytes += int64(st)
+		}
+		if a.IndexerElems > 0 && i < len(a.IndexerLayers) && a.IndexerLayers[i] {
+			// the indexer keys of a sparse-attention layer, cached for the whole context
+			idx := float64(a.IndexerElems) * o.KVType.Bytes
+			b += idx * float64(ctxTok)
+			kv.BytesPerToken += idx
+			indexLayers++
 		}
 		kv.PerLayer[i] = int64(b)
 		kv.TotalBytes += int64(b)
@@ -186,6 +233,9 @@ func genericKV(a *model.Arch, o Options) KV {
 	if a.SharedKVLayers > 0 {
 		kv.Notes = append(kv.Notes, fmt.Sprintf("last %d layers reuse earlier KV", a.SharedKVLayers))
 	}
+	if indexLayers > 0 {
+		kv.Method += fmt.Sprintf(", %d indexer key caches", indexLayers)
+	}
 	if a.KVHeads == 0 && !mla {
 		kv.Approx = true
 		kv.Notes = append(kv.Notes, "KV head count missing")
@@ -193,66 +243,78 @@ func genericKV(a *model.Arch, o Options) KV {
 	return kv
 }
 
-// deepseekV4KV models DeepSeek-V4/V4.1 compressed sparse attention, following
-// the reference inference code (inference/model.py):
-//   - every layer (backbone + MTP) keeps a ring buffer of window_size raw KV
-//     rows of head_dim elements;
-//   - only kv_source layers store compressed KV: max_seq_len/ratio rows of
-//     head_dim, shared by every layer with the same ratio;
-//   - index-source layers that are also KV sources own an indexer key cache of
-//     max_seq_len/ratio rows of index_head_dim.
+// deepseekV4KV sizes DeepSeek V4 / V4.1 compressed sparse attention the way
+// llama.cpp lays it out (llama-kv-cache-dsv4.cpp). Every cache is per
+// sequence and holds keys only:
+//   - a raw window in every backbone layer: window + ubatch cells;
+//   - V4 (ratios 4 and 128): each compressed layer keeps ctx/ratio rows; the
+//     ratio-4 layers also keep lightning-indexer keys for those rows;
+//   - V4.1 (KV source layers): only the sources store rows, ctx/ratio of
+//     key + indexer width, read by every layer that shares them;
+//   - small f32 compressor states.
+//
+// With layers split over several GPUs, each extra GPU that reads a V4.1
+// source keeps a mirror of it; that is not counted here.
 func deepseekV4KV(a *model.Arch, o Options) KV {
-	kv := KV{Method: "DeepSeek-V4 compressed sparse attention (sliding window + shared compressed KV)", Approx: true}
-	kv.Notes = append(kv.Notes, "layout from the DeepSeek reference implementation; engines may differ")
-	head := a.HeadDimK
-	if head == 0 {
-		head = 512
+	kv := KV{Method: "DeepSeek-V4 compressed sparse attention (window + compressed KV)"}
+	key := int64(a.HeadDimK) * int64(max(a.KVHeads, 1))
+	if key == 0 {
+		key = 512
 	}
-	win := a.Window
+	idx := int64(a.IndexHeadDim)
+	win := int64(a.Window)
 	if win == 0 {
 		win = 128
 	}
-	nAll := len(a.CompressRatios)
-	if nAll < a.Layers {
-		nAll = a.Layers
-	}
-	ctx := int64(o.Context)
+	ctxSeq := padCells(int64(o.Context))
 	par := float64(o.Parallel)
-	kv.PerLayer = make([]int64, max(a.Layers, 1))
-	attr := func(layer int, b int64) {
-		if layer < 0 || layer >= len(kv.PerLayer) {
-			layer = len(kv.PerLayer) - 1
+	bpe := o.KVType.Bytes
+	n := max(a.Layers, 1)
+	kv.PerLayer = make([]int64, n)
+	attr := func(layer int, b float64, fixed bool) {
+		if layer < 0 || layer >= n {
+			layer = n - 1
 		}
-		kv.PerLayer[layer] += b
-	}
-	// Sliding-window ring buffers (context independent beyond the window).
-	w := int64(win)
-	if ctx < w {
-		w = ctx
-	}
-	perLayerWin := int64(float64(w*int64(head)) * o.KVType.Bytes * par)
-	for l := 0; l < nAll; l++ {
-		attr(l, perLayerWin)
-		kv.FixedBytes += perLayerWin
-	}
-	isIndex := map[int]bool{}
-	for _, l := range a.IndexSourceLayers {
-		isIndex[l] = true
-	}
-	for _, l := range a.KVSourceLayers {
-		if l < 0 || l >= len(a.CompressRatios) {
-			continue
+		kv.PerLayer[layer] += int64(b)
+		if fixed {
+			kv.FixedBytes += int64(b)
 		}
-		r := a.CompressRatios[l]
-		if r <= 0 {
-			continue
+	}
+	// compressed rows of ratio r, and the f32 compressor state behind them
+	rows := func(r int64) int64 { return padCells(max(1, (ctxSeq+r-1)/r)) }
+	compressed := func(layer int, r, elems, state int64) {
+		attr(layer, float64(rows(r)*elems)*bpe*par, false)
+		kv.BytesPerToken += float64(elems) / float64(r) * bpe
+		attr(layer, float64(state)*par, true)
+	}
+
+	rawCells := padCells(min(ctxSeq, win+int64(o.UBatch)))
+	for l := 0; l < a.Layers; l++ {
+		attr(l, float64(rawCells*key)*bpe*par, true)
+	}
+	ratio := func(l int) int64 {
+		if l < 0 || l >= len(a.CompressRatios) || l >= n {
+			return 0
 		}
-		perTok := float64(head) / float64(r) * o.KVType.Bytes
-		if isIndex[l] && a.IndexHeadDim > 0 {
-			perTok += float64(a.IndexHeadDim) / float64(r) * o.KVType.Bytes
+		return int64(a.CompressRatios[l])
+	}
+	if len(a.KVSourceLayers) > 0 { // V4.1
+		for _, l := range a.KVSourceLayers {
+			if r := ratio(l); r > 0 {
+				compressed(l, r, key+idx, 8*r*key)
+			}
 		}
-		kv.BytesPerToken += perTok
-		attr(l, int64(perTok*float64(ctx)*par))
+		kv.Notes = append(kv.Notes, "layers split over several GPUs add a mirror of the shared compressed KV per extra GPU")
+	} else { // V4
+		const csa = 4 // the ratio whose layers carry the lightning indexer
+		for l := 0; l < n; l++ {
+			switch r := ratio(l); {
+			case r == csa:
+				compressed(l, r, key+idx, 32*r*key+128*idx)
+			case r > 0:
+				compressed(l, r, key, 8*r*key)
+			}
+		}
 	}
 	for _, b := range kv.PerLayer {
 		kv.TotalBytes += b
@@ -260,12 +322,30 @@ func deepseekV4KV(a *model.Arch, o Options) KV {
 	return kv
 }
 
-// Compute estimates the activation / compute buffer an engine like llama.cpp
-// allocates on the device that runs the graph (heuristic, assumes flash
-// attention). It scales with the physical batch, hidden size and vocab.
+// Compute estimates the compute buffers llama.cpp reserves next to the
+// weights and the KV cache: the graph buffer on each device that runs
+// layers, plus the smaller host-side input buffer. It is a heuristic,
+// calibrated on llama-server b12803 (flash attention on, -np given) with
+// Metal and CUDA over five architectures of 2B to 27B, contexts of 2K to
+// 262K, -ub 128 to 2048 and 1 to 4 sequences. On one device it stays within
+// about 50 MiB of the logged sizes, a little on the high side.
+//
+// Per token of a physical batch the graph keeps three feed-forward-wide
+// tensors and about five hidden-wide ones alive. On top of that come the
+// attention masks (batch x cache cells), one row of logits per sequence
+// (llama-server reserves no more; a client that leaves n_outputs_max at its
+// default reserves a full batch of them), per-layer input embeddings, and,
+// with several sequences, a gathered copy of one layer's keys and values.
+// Without flash attention the buffer also grows by batch x context x heads.
+//
+// Layers split over several GPUs cost much more: every GPU reserves a graph
+// buffer about 1.5 times the single one, and the masks take 8 bytes per cell
+// on each GPU and on the host instead of 2 (measured on two RTX 3090s, where
+// a 27B model at 262K reserved 2.9 GiB on the cards and 1.1 GiB on the host).
 func Compute(a *model.Arch, o Options) int64 {
 	o = o.norm()
 	ub := int64(o.UBatch)
+	par := int64(o.Parallel)
 	hidden := int64(a.Hidden)
 	if hidden == 0 {
 		hidden = 4096
@@ -274,36 +354,71 @@ func Compute(a *model.Arch, o Options) int64 {
 	if vocab == 0 {
 		vocab = 32000
 	}
-	act := ub * hidden * 4 * 12 // residual stream, norms, attention/FFN intermediates (f32)
-	logits := ub * vocab * 4    // output logits for a full ubatch
-	moe := int64(0)
+	ffn := int64(a.FFN)
+	if ffn == 0 {
+		ffn = 4 * hidden
+	}
+	wide := 3 * ffn // floats per token in feed-forward-wide tensors
 	if a.ExpertsUsed > 0 {
-		moe = ub * int64(a.ExpertsUsed) * hidden * 4 * 2
+		// The routed experts in use run side by side.
+		eff := int64(a.ExpertFFN)
+		if eff == 0 {
+			eff = ffn
+		}
+		wide = max(wide, int64(a.ExpertsUsed)*(3*eff+hidden))
 	}
-	b := act + logits + moe
-	if min := int64(256 << 20); b < min {
-		b = min
+	act := ub * 4 * (wide + 5*hidden)
+
+	cells := padCells(int64(o.Context)) // cache cells one sequence can attend to
+	for _, k := range a.LayerKinds {
+		if k == model.LayerSliding {
+			cells += swaCells(a, o)
+			break
+		}
 	}
-	return b
+	maskBytes := int64(5)      // per cell: about 3 on the device and 2 on the host
+	inputs := ub * hidden * 16 // host-side batch inputs
+	if g := int64(o.GPUs); g > 1 {
+		act = g * act * 3 / 2
+		maskBytes = 8*g + 8
+		inputs = inputs * 5 / 2
+	}
+	masks := ub * cells * maskBytes
+	logits := par * vocab * 4
+	perLayer := 2 * ub * int64(a.Layers) * int64(a.PerLayerEmbd) * 4
+
+	var gather int64
+	if par > 1 {
+		for _, b := range EstimateKV(a, o).PerLayer {
+			gather = max(gather, b)
+		}
+	}
+	const fixed = 16 << 20
+	return act + masks + logits + inputs + perLayer + gather + fixed
 }
 
 // QuantPreset is a hypothetical target precision for re-quantizing a
 // safetensors checkpoint.
 type QuantPreset struct {
 	Name string
-	BPW  float64
+	BPW  float64 // bits per weight of the blocks
+	// llama.cpp's quantizer keeps the output head at Q6_K (Q5_K for the
+	// 1- and 2-bit types) and gives untied token embeddings their own type,
+	// which is why small models come out above the nominal figure.
+	OutputBPW, EmbedBPW float64
 }
 
-// QuantPresets are typical effective bits-per-weight of GGUF/other formats.
+// QuantPresets are the bits per weight of GGUF quant mixes, fitted to real
+// files of 8B to 70B models (within about 2% of their size).
 var QuantPresets = []QuantPreset{
-	{"BF16", 16},
-	{"Q8_0 / FP8", 8.5},
-	{"Q6_K", 6.56},
-	{"Q5_K_M", 5.69},
-	{"Q4_K_M", 4.85},
-	{"IQ4_XS", 4.25},
-	{"Q3_K_M", 3.91},
-	{"Q2_K", 3.35},
-	{"IQ2_XXS", 2.06},
-	{"IQ1_S", 1.56},
+	{"BF16", 16, 16, 16},
+	{"Q8_0 / FP8", 8.5, 8.5, 8.5},
+	{"Q6_K", 6.5625, 6.5625, 6.5625},
+	{"Q5_K_M", 5.65, 6.5625, 5.5},
+	{"Q4_K_M", 4.79, 6.5625, 4.5},
+	{"IQ4_XS", 4.30, 6.5625, 4.25},
+	{"Q3_K_M", 3.85, 6.5625, 3.4375},
+	{"Q2_K", 2.94, 6.5625, 2.625},
+	{"IQ2_XXS", 2.12, 5.5, 2.625},
+	{"IQ1_S", 1.70, 5.5, 2.625},
 }

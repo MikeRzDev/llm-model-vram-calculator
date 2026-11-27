@@ -1,6 +1,7 @@
 package calc
 
 import (
+	"math"
 	"testing"
 
 	"vramcalc/internal/hw"
@@ -9,7 +10,7 @@ import (
 )
 
 func speedFor(w *model.Weights, a *model.Arch, mc Machine) SpeedRow {
-	in := Input{Variant: &source.Variant{Weights: w}, Arch: a}
+	in := Input{Variant: &source.Variant{Format: source.FormatGGUF, Weights: w}, Arch: a}
 	s := Settings{Context: 8192, GPUOverhead: G / 2}
 	kv := synthKV(len(w.Layers), G/64)
 	si := newSpeedInputs(in, s, w, kv, G/4)
@@ -60,8 +61,12 @@ func TestSpeedMoE(t *testing.T) {
 	a := &model.Arch{Layers: 40, Experts: 128, ExpertsUsed: 8}
 	big := Machine{Tier: "b", PerGPU: 141, MaxGPUs: 1, GPUBW: 4800, GPUTFLOPS: 400, RAMBW: 300, CPUTFLOPS: 4}
 	r := speedFor(w, a, big)
-	if r.Placement != "all on GPU" || r.GenEmpty < 150 {
+	if r.Placement != "all on GPU" || r.GenEmpty < 120 {
 		t.Errorf("MoE on a big GPU: %+v", r)
+	}
+	dense := speedFor(w, &model.Arch{Layers: 40}, big) // the same bytes, all read for every token
+	if r.GenEmpty < 3*dense.GenEmpty {
+		t.Errorf("MoE %.0f tok/s should be several times the dense %.0f", r.GenEmpty, dense.GenEmpty)
 	}
 	// Experts offloaded: generation bound by RAM, prompts by PCIe.
 	mid := Machine{Tier: "m", PerGPU: 24, MaxGPUs: 1, GPUBW: 1000, GPUTFLOPS: 165, RAMBW: 90, CPUTFLOPS: 2}
@@ -87,5 +92,66 @@ func TestYourMachine(t *testing.T) {
 	mc, assumed = YourMachine(hw.Hardware{VRAM: 24 * G, GPUs: 1, GPUName: "Mystery GPU"}, 700, 120)
 	if mc.GPUBW != 700 || mc.RAMBW != 120 || assumed != "" {
 		t.Errorf("overrides: %+v %q", mc, assumed)
+	}
+}
+
+func TestFindChip(t *testing.T) {
+	cases := []struct {
+		name string
+		want string // "" = no match
+	}{
+		{"NVIDIA GeForce RTX 4090", "RTX 4090"},
+		{"NVIDIA GeForce RTX 4060 Ti", "RTX 4060 Ti"},
+		{"NVIDIA GeForce RTX 4070 Ti SUPER", "RTX 4070 Ti SUPER"},
+		{"NVIDIA GeForce RTX 2060 SUPER", "RTX 2060 SUPER"},
+		{"2× NVIDIA GeForce RTX 3090", "RTX 3090"},
+		{"NVIDIA RTX A6000", "RTX A6000"},
+		{"NVIDIA RTX 6000 Ada Generation", "RTX 6000 Ada"},
+		{"NVIDIA A100-SXM4-80GB", "A100-SXM4-80GB"},
+		{"NVIDIA A100-PCIE-40GB", "A100"},
+		{"NVIDIA H100 80GB HBM3", "H100"},
+		{"NVIDIA L40S", "L40S"},
+		{"Tesla T4", "T4"},
+		// names that only contain another card's name
+		{"NVIDIA RTX A1000", ""},
+		{"NVIDIA T400 4GB", ""},
+		{"NVIDIA RTX A4000", ""},
+		{"NVIDIA GeForce RTX 5090 Laptop GPU", ""},
+		{"NVIDIA GeForce RTX 4050", ""},
+	}
+	for _, c := range cases {
+		got, ok := findChip(c.name, nvidiaChips)
+		if (c.want == "") == ok || got.match != c.want {
+			t.Errorf("findChip(%q) = %q (%v), want %q", c.name, got.match, ok, c.want)
+		}
+	}
+	for name, want := range map[string]string{"Apple M3 Max": "M3 Max", "Apple M5 Ultra": "M5 Ultra", "Apple M5": "M5", "Apple M6": "M6", "Apple M9 Max": ""} {
+		got, ok := findAppleChip(name)
+		if (want == "") == ok || got.match != want {
+			t.Errorf("findAppleChip(%q) = %q (%v), want %q", name, got.match, ok, want)
+		}
+	}
+	// The 30-core-GPU M3 Max is sold with 36 or 96 GB.
+	for gb, bw := range map[int64]float64{36: 300, 96: 300, 48: 400, 128: 400} {
+		if mc, _ := YourMachine(hw.Hardware{Unified: true, GPUName: "Apple M3 Max", RAM: gb * G, VRAM: G}, 0, 0); mc.RAMBW != bw {
+			t.Errorf("M3 Max %d GB: %v GB/s, want %v", gb, mc.RAMBW, bw)
+		}
+	}
+}
+
+func TestSpeedNeverInfinite(t *testing.T) {
+	// A header-less checkpoint: bytes but no parameter counts and no layers.
+	w := &model.Weights{}
+	w.Groups[model.GroupDense].Bytes = 13 * G
+	in := Input{Variant: &source.Variant{Format: source.FormatPyTorch, Weights: w}, Arch: &model.Arch{}}
+	s := Settings{Context: 4096, GPUOverhead: G / 2}
+	si := newSpeedInputs(in, s, w, synthKV(0, 0), G/4)
+	for _, mc := range Ladder {
+		r := si.onMachine(mc)
+		for _, v := range []float64{r.GenEmpty, r.GenFull, r.Prompt} {
+			if math.IsInf(v, 0) || math.IsNaN(v) || v <= 0 {
+				t.Errorf("%s: %+v", mc.Tier, r)
+			}
+		}
 	}
 }

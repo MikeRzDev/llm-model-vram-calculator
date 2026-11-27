@@ -78,3 +78,53 @@ func TestGroupFlatAndSafetensors(t *testing.T) {
 		t.Error("ambiguous quant should error")
 	}
 }
+
+func TestGroupMTP(t *testing.T) {
+	// Gemma 4 layout: MTP heads next to the model, in the root and in MTP/.
+	r := &Repo{Files: []hf.File{
+		f("gemma-4-E2B-it-Q4_K_M.gguf", 2963),
+		f("gemma-4-E2B-it-Q8_0.gguf", 4814),
+		f("mtp-gemma-4-E2B-it.gguf", 93),
+		f("MTP/mtp-gemma-4-E2B-it-Q8_0.gguf", 93),
+		f("MTP/mtp-gemma-4-E2B-it-BF16.gguf", 162),
+		f("mmproj-F16.gguf", 940),
+	}}
+	r.group()
+	if len(r.Variants) != 2 || len(r.ExtrasOf(ExtraDraft)) != 3 {
+		t.Fatalf("variants %d, drafts %d", len(r.Variants), len(r.ExtrasOf(ExtraDraft)))
+	}
+	if v, err := r.FindVariant("Q8_0"); err != nil || v.Bytes != 4814 {
+		t.Errorf("FindVariant(Q8_0): %v %v", v, err)
+	}
+
+	// Whole models that include MTP layers are models, not add-ons.
+	r = &Repo{Files: []hf.File{
+		f("Qwen3.8-27B-NVFP4-MTP-LOW.gguf", 14815),
+		f("Qwen3.8-27B-NVFP4-MTP-HIGH.gguf", 16757),
+		f("mmproj-BF16.gguf", 888),
+	}}
+	r.group()
+	if len(r.Variants) != 2 || len(r.ExtrasOf(ExtraDraft)) != 0 {
+		t.Fatalf("MTP models: variants %d, drafts %d", len(r.Variants), len(r.ExtrasOf(ExtraDraft)))
+	}
+
+	// A small file with the marker in the middle, next to a big model, is an add-on.
+	r = &Repo{Files: []hf.File{f("M-Q4_K_M.gguf", 4000), f("M-mtp-Q8_0.gguf", 90)}}
+	r.group()
+	if len(r.Variants) != 1 || len(r.ExtrasOf(ExtraDraft)) != 1 {
+		t.Fatalf("mid marker: variants %d, drafts %d", len(r.Variants), len(r.ExtrasOf(ExtraDraft)))
+	}
+}
+
+func TestDuplicateLabelsKeepCleanNames(t *testing.T) {
+	r := &Repo{Files: []hf.File{f("a/M-Q8_0.gguf", 10), f("a/N-Q8_0.gguf", 20), f("a/N-Q4_0.gguf", 5)}}
+	r.group()
+	for _, v := range r.Variants {
+		if len(v.Name) > 5 && v.Name[len(v.Name)-5:] == ".gguf" {
+			t.Errorf("variant name keeps its extension: %q", v.Name)
+		}
+	}
+	if _, err := r.FindVariant("M-Q8_0"); err != nil {
+		t.Errorf("FindVariant(M-Q8_0): %v", err)
+	}
+}

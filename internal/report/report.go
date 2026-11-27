@@ -131,8 +131,17 @@ func Detail(w io.Writer, r calc.Result) {
 	}
 	fmt.Fprintf(tw, "= Weights\t%s\t%s\t\n", Params(r.Params), Bytes(r.WeightBytes+r.MMProjBytes+r.DraftBytes))
 	fmt.Fprintf(tw, "KV cache (%s/token)\t\t%s\t\n", Bytes(int64(r.KV.BytesPerToken)), Bytes(r.KV.TotalBytes))
+	if r.DraftContext > 0 {
+		fmt.Fprintf(tw, "Draft model KV + compute\t\t%s\t\n", Bytes(r.DraftContext))
+	}
 	fmt.Fprintf(tw, "Compute buffer (est.)\t\t%s\t\n", Bytes(r.Compute))
-	fmt.Fprintf(tw, "= Total\t\t%s\t\n", Bytes(r.Total))
+	if r.LazyBytes > 0 {
+		fmt.Fprintf(tw, "Lookup tables read from disk on demand\t\t-%s\t\n", Bytes(r.LazyBytes))
+	}
+	if r.UnloadedBytes > 0 {
+		fmt.Fprintf(tw, "MTP layers not loaded by default\t\t-%s\t\n", Bytes(r.UnloadedBytes))
+	}
+	fmt.Fprintf(tw, "= Total in memory\t\t%s\t\n", Bytes(r.Total))
 	tw.Flush()
 	fmt.Fprintf(w, "\nKV method: %s", r.KV.Method)
 	if r.KV.Approx {
@@ -197,7 +206,7 @@ func Summary(w io.Writer, rs []calc.Result) {
 	tw := tabwriter.NewWriter(w, 2, 4, 2, ' ', tabwriter.AlignRight)
 	fmt.Fprintln(tw, "Variant\tWeights\tof which RAM-only\tKV\tTotal\tVRAM used\tRAM used\tFit\t")
 	for _, r := range rs {
-		ramOnly := r.Weights.Groups[model.GroupEmbed].Bytes + r.Weights.Groups[model.GroupLookup].Bytes
+		ramOnly := r.Weights.Groups[model.GroupEmbed].Bytes + r.Weights.Groups[model.GroupLookup].Bytes - r.LazyBytes
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t\n", r.Variant, Bytes(r.WeightBytes), dash(ramOnly), Bytes(r.KV.TotalBytes),
 			Bytes(r.Total), Bytes(r.Plan.VRAMUsed), Bytes(r.Plan.RAMUsed), VerdictIcon(r.Plan.Verdict)+" "+r.Plan.VerdictS)
 	}
@@ -246,7 +255,7 @@ func MinSpecLines(ms calc.MinSpec) [][2]string {
 		} else {
 			line += " (larger than any Mac)"
 		}
-		if u.RAMRaisedLimit > 0 {
+		if u.RAMRaisedLimit > 0 && ceilGiB(u.RAMRaisedLimit) != ceilGiB(u.RAM) {
 			line += fmt.Sprintf("; %s if you raise iogpu.wired_limit_mb", ceilGiB(u.RAMRaisedLimit))
 		}
 		out = append(out, [2]string{"Apple Silicon", line})
@@ -264,14 +273,14 @@ func MinSpecs(w io.Writer, r calc.Result) {
 	fmt.Fprintf(w, "Arch:     %s\n", ArchLine(r.Arch))
 	fmt.Fprintf(w, "Settings: context %s × %d seq, KV cache %s\n", Tokens(r.Settings.Context), r.Settings.Parallel, r.Settings.KVType)
 	fmt.Fprintf(w, "Needs:    %s weights + %s KV cache + %s compute = %s\n\n",
-		Bytes(r.WeightBytes+r.MMProjBytes+r.DraftBytes), Bytes(r.KV.TotalBytes), Bytes(r.Compute), Bytes(r.Total))
+		Bytes(r.WeightBytes-r.LazyBytes-r.UnloadedBytes+r.MMProjBytes+r.DraftBytes), Bytes(r.KV.TotalBytes+r.DraftContext), Bytes(r.Compute), Bytes(r.Total))
 	fmt.Fprintln(w, "Minimum hardware:")
 	tw := tabwriter.NewWriter(w, 2, 4, 2, ' ', 0)
 	for _, l := range MinSpecLines(r.MinSpec) {
 		fmt.Fprintf(tw, "  %s\t%s\n", l[0], l[1])
 	}
 	tw.Flush()
-	fmt.Fprintf(w, "\nRAM figures leave %.0f%% for the OS. Multi-GPU setups assume the model splits evenly across cards.\n", planner.OSReserve*100)
+	fmt.Fprintf(w, "\nRAM figures leave %.0f%% (at least 1 GiB) for the OS. Multi-GPU setups count a compute buffer per card and llama.cpp's allowance for whole layers not filling each card.\n", planner.OSReserve*100)
 	for _, n := range r.Notes {
 		fmt.Fprintf(w, "Note: %s\n", n)
 	}
@@ -300,7 +309,7 @@ func MinSummary(w io.Writer, rs []calc.Result) {
 		ms := r.MinSpec
 		setup := "-"
 		if opts := ms.DisplayOptions(); len(opts) > 0 {
-			setup = fmt.Sprintf("%d× %.0f GB", opts[0].Count, float64(opts[0].PerGPU)/hw.GB)
+			setup = fmt.Sprintf("%d× %d GB", opts[0].Count, opts[0].GB)
 		}
 		row := fmt.Sprintf("%s\t%s\t%s\t%s\t%s\t", r.Variant, Bytes(r.Total), ceilGiB(ms.FullGPU.VRAM), ceilGiB(ms.FullGPU.RAM), setup)
 		if moe {

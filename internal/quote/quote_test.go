@@ -247,3 +247,27 @@ func TestProbe(t *testing.T) {
 		t.Error("unreachable endpoint probed fine")
 	}
 }
+
+func TestNumLocalesAndRemarks(t *testing.T) {
+	for in, want := range map[string]float64{
+		`"1,299.00"`: 1299, `"1.299,50 €"`: 1299.5, `"1299 (2 units)"`: 1299, `"Rs. 54,990"`: 54990,
+		`"1.299"`: 1299, `"45,5"`: 45.5, `"1.299.000"`: 1299000, `"Fr. 1'299.50"`: 1299.5,
+		`1299.5`: 1299.5, `null`: 0, `""`: 0, `"n/a"`: 0,
+	} {
+		var n Num
+		if err := json.Unmarshal([]byte(in), &n); err != nil || float64(n) != want {
+			t.Errorf("Num(%s) = %v (%v), want %v", in, float64(n), err, want)
+		}
+	}
+}
+
+func TestTotalLeavesUnpricedPartsOut(t *testing.T) {
+	b := Build{Parts: []Part{{Item: "GPU", Qty: 2, UnitPrice: 1500}, {Item: "Case"}}}
+	b.normalize()
+	if b.Total != 3000 || b.Unpriced != 1 {
+		t.Errorf("total %v, unpriced %d", b.Total, b.Unpriced)
+	}
+	if got := Money(12999.5, "USD"); got != "12,999.50 USD" {
+		t.Errorf("Money keeps cents above 10,000: %q", got)
+	}
+}

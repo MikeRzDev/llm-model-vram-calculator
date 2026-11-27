@@ -57,7 +57,34 @@ type Weights struct {
 	DTypes map[string]int64
 	// Exact is false when sizes were only estimated (e.g. no headers).
 	Exact bool
+	// LazyBytes is the part of the lookup tables llama.cpp does not keep in
+	// memory: per-layer embedding tables over 4 GiB are read from disk row
+	// by row (its default lazy mode). LazyCapable is what it would read that
+	// way with -lzm on. Both are part of Groups[GroupLookup].
+	LazyBytes   int64
+	LazyCapable int64
+	// Unloaded is the part of Groups[GroupDraft] the engine leaves on disk:
+	// llama.cpp skips MTP / NextN layers stored in a GGUF unless asked for
+	// them (load_mtp).
+	Unloaded int64
 }
+
+// LazyThreshold is the tensor size above which llama.cpp's default lazy
+// mode reads a marked lookup table on demand (llama-model-loader.cpp).
+const LazyThreshold = 4 << 30
+
+// LazyLookupArch reports the GGUF architectures whose per-layer embedding
+// table llama.cpp marks for on-demand reading.
+func LazyLookupArch(arch string) bool {
+	switch arch {
+	case "gemma4", "deepseek41", "qwen4exp", "hy_v4_flash":
+		return true
+	}
+	return false
+}
+
+// Resident is the weight bytes that have to be held in memory.
+func (w *Weights) Resident() int64 { return w.Total().Bytes - w.LazyBytes - w.Unloaded }
 
 // Total returns the total of all groups.
 func (w *Weights) Total() Stat {
@@ -82,24 +109,47 @@ func (w *Weights) Clone() *Weights {
 	return &c
 }
 
-// Requantize returns a copy where every group is re-sized to bpw bits per
-// parameter. Small tensors (norms, biases) are kept as they are in practice
-// at higher precision, which we approximate by applying bpw uniformly.
-func (w *Weights) Requantize(bpw float64) *Weights {
+// Requantize returns a copy re-sized the way llama.cpp's quantizer lays a
+// file out: body bits per weight for the blocks, output for the output head
+// (it is kept at a higher precision), embed for the token embeddings. Tied
+// embeddings serve as the output head and take its precision. A vision
+// tower ships as a separate 16-bit projector file, so it keeps its size
+// (halved if stored as 32-bit).
+func (w *Weights) Requantize(body, output, embed float64) *Weights {
 	c := w.Clone()
-	sz := func(s *Stat) {
+	sz := func(s *Stat, bpw float64) {
 		if s.Params > 0 {
 			s.Bytes = int64(float64(s.Params) * bpw / 8)
 		}
 	}
+	tied := c.Groups[GroupOutput].Bytes == 0
 	for i := range c.Groups {
-		sz(&c.Groups[i])
+		switch Group(i) {
+		case GroupOutput:
+			sz(&c.Groups[i], output)
+		case GroupEmbed:
+			if tied {
+				sz(&c.Groups[i], output)
+			} else {
+				sz(&c.Groups[i], embed)
+			}
+		case GroupVision:
+			if v := &c.Groups[i]; v.Params > 0 {
+				v.Bytes = min(v.Bytes, v.Params*2)
+			}
+		default:
+			sz(&c.Groups[i], body)
+		}
 	}
 	for i := range c.Layers {
-		sz(&c.Layers[i].Dense)
-		sz(&c.Layers[i].Experts)
+		sz(&c.Layers[i].Dense, body)
+		sz(&c.Layers[i].Experts, body)
 	}
 	c.DTypes = nil
+	c.LazyBytes, c.LazyCapable = 0, 0
+	if c.Unloaded > 0 {
+		c.Unloaded = c.Groups[GroupDraft].Bytes
+	}
 	return c
 }
 
@@ -109,6 +159,9 @@ type Builder struct {
 	BackboneLayer int // number of backbone layers; blocks >= this are draft/MTP
 	PackedFP4     bool
 	PackedBits    int // bits for GPTQ/AWQ-style int32 packed qweight
+	// LazyLookup: the engine can read this model's per-layer embedding
+	// table from disk on demand (see LazyLookupArch).
+	LazyLookup bool
 }
 
 // NewBuilder creates a builder for a model with the given backbone layer count.
@@ -120,8 +173,11 @@ var (
 	layerRe  = regexp.MustCompile(`(?:^|\.)(?:layers|blk|h|block|blocks|decoder\.layers)\.(\d+)\.`)
 	visionRe = regexp.MustCompile(`(?i)(^|\.)(vision|visual|vit|vision_tower|vision_model|image_encoder|audio|audio_tower|audio_model|mm_projector|multi_modal_projector|aligner|siglip|connector|resampler|embed_vision|embed_audio|image_newline|image_start|image_end|patch_embed)(\.|_|$)|^(v|a|mm)\.`)
 	draftRe  = regexp.MustCompile(`(?i)(^|\.)(mtp|nextn|dspark|eagle|medusa|draft)(\.|_|$)|\.(eh_proj|enorm|hnorm|shared_head)\.`)
-	expertRe = regexp.MustCompile(`(^|\.)experts\.|_exps(\.|$)|\.experts_|block_sparse_moe\.experts|mlp\.experts$|\.mlp\.mlp[12]_(weight|bias)`)
-	lookupRe = regexp.MustCompile(`(?i)engram\.embed|per_layer_token_embd|embed_tokens_per_layer|ple\.|ngram_embed|hash_embed`)
+	// GGUF: exactly the tensors llama.cpp's --n-cpu-moe keeps in RAM
+	// (ffn_{up,down,gate,gate_up}_{ch,}exps); other "_exps" tensors such as
+	// attn_v_exps stay with the layer.
+	expertRe = regexp.MustCompile(`(^|\.)experts\.|\.ffn_(up|down|gate|gate_up)_(ch)?exps(\.|$)|\.experts_|block_sparse_moe\.experts|mlp\.experts$|\.mlp\.mlp[12]_(weight|bias)`)
+	lookupRe = regexp.MustCompile(`(?i)engram\.embed|per_layer_token_embd|embed_tokens_per_layer|(^|\.)ple\.|ngram_embed|hash_embed`)
 	embedRe  = regexp.MustCompile(`(?i)(^|\.)(embed_tokens|token_embd|tok_embeddings|wte|word_embeddings|embed|embeddings|embedding)\.(weight|scale|qweight|scales)$|(^|\.)token_embd$`)
 	outputRe = regexp.MustCompile(`(?i)(^|\.)(lm_head|output|head|embed_out|output_layer)\.(weight|scale|qweight|scales|bias)$`)
 	// quantization side-tensors: count bytes, not parameters
@@ -184,6 +240,12 @@ func (b *Builder) Add(name, dtype string, elems, bytes int64) {
 	g := Classify(name, b.BackboneLayer)
 	b.W.Groups[g].add(params, bytes)
 	b.W.DTypes[up] += bytes
+	if g == GroupLookup && b.LazyLookup && strings.Contains(name, "per_layer_token_embd") {
+		b.W.LazyCapable += bytes
+		if bytes > LazyThreshold {
+			b.W.LazyBytes += bytes
+		}
+	}
 	if g == GroupDense || g == GroupExperts {
 		n := strings.TrimPrefix(strings.TrimPrefix(name, "model."), "language_model.")
 		if l := LayerOf(n); l >= 0 && l < 4096 {

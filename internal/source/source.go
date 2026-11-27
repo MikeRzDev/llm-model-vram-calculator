@@ -76,6 +76,9 @@ type Repo struct {
 	Variants []*Variant
 	Extras   []Extra
 	client   *hf.Client
+
+	extraMu   sync.Mutex
+	extraArch map[string]*model.Arch // by path, filled by LoadExtraArch
 }
 
 // Progress reports loading progress.
@@ -125,10 +128,31 @@ func Open(ctx context.Context, c *hf.Client, ref hf.Ref, prog Progress) (*Repo, 
 	return r, nil
 }
 
+// draftPrefixRe matches files that are a draft / MTP head by themselves:
+// "mtp-<model>.gguf", "dspark-<model>-Q8_0.gguf", "dflash-<model>.gguf", or anything in an MTP/
+// dspark/ draft/ directory.
+var draftPrefixRe = regexp.MustCompile(`^(mtp|dspark|dflash|draft|eagle)([-_.]|$)`)
+
+// draftSizeRatio: a file only named like a draft ("-mtp", "draft" somewhere
+// in the name) is taken as one when a model in the repo is this many times
+// larger. Whole models that merely include MTP layers ("M-MTP-Q4_K_M.gguf")
+// carry the same marker.
+const draftSizeRatio = 4
+
 func (r *Repo) group() {
 	ggufGroups := map[string][]hf.File{}
 	stGroups := map[string][]hf.File{}
 	var bins []hf.File
+	var maybeDraft []hf.File
+	addGGUF := func(f hf.File) {
+		stem := shardRe.ReplaceAllString(path.Base(f.Path), "")
+		stem = strings.TrimSuffix(stem, ".gguf")
+		key := path.Dir(f.Path) + "/" + stem
+		ggufGroups[key] = append(ggufGroups[key], f)
+	}
+	addDraft := func(f hf.File) {
+		r.Extras = append(r.Extras, Extra{Kind: ExtraDraft, Name: strings.TrimSuffix(path.Base(f.Path), ".gguf"), Path: f.Path, Bytes: f.Bytes()})
+	}
 	for _, f := range r.Files {
 		base := path.Base(f.Path)
 		lower := strings.ToLower(base)
@@ -146,15 +170,21 @@ func (r *Repo) group() {
 					r.Extras = append(r.Extras, Extra{Kind: ExtraLookup, Name: labelFor(base), Path: f.Path, Bytes: f.Bytes()})
 					continue
 				}
-			case strings.Contains(lower, "dspark") || strings.Contains(lower, "draft") || strings.Contains(lower, "-mtp") || strings.Contains(lower, "eagle"):
-				r.Extras = append(r.Extras, Extra{Kind: ExtraDraft, Name: strings.TrimSuffix(base, ".gguf"), Path: f.Path, Bytes: f.Bytes()})
+			case draftPrefixRe.MatchString(lower) || draftPrefixRe.MatchString(strings.ToLower(path.Base(dir))):
+				addDraft(f)
+				continue
+			case strings.Contains(lower, "dspark") || strings.Contains(lower, "draft") || strings.Contains(lower, "-mtp") ||
+				strings.Contains(lower, "_mtp") || strings.Contains(lower, "eagle"):
+				if strings.HasSuffix(lower, ".gguf_file") {
+					addDraft(f)
+				} else {
+					maybeDraft = append(maybeDraft, f) // decided below, by size
+				}
 				continue
 			case strings.HasSuffix(lower, ".gguf_file"):
 				continue
 			}
-			stem := shardRe.ReplaceAllString(base, "")
-			stem = strings.TrimSuffix(stem, ".gguf")
-			ggufGroups[dir+"/"+stem] = append(ggufGroups[dir+"/"+stem], f)
+			addGGUF(f)
 		case stShard.MatchString(lower):
 			if strings.Contains(lower, "adapter") {
 				continue
@@ -162,6 +192,24 @@ func (r *Repo) group() {
 			stGroups[dir] = append(stGroups[dir], f)
 		case binShard.MatchString(base) && dir == ".":
 			bins = append(bins, f)
+		}
+	}
+
+	// Files only named like a draft: add-ons next to a much larger model,
+	// models otherwise.
+	var largest int64
+	for _, fs := range ggufGroups {
+		var b int64
+		for _, f := range fs {
+			b += f.Bytes()
+		}
+		largest = max(largest, b)
+	}
+	for _, f := range maybeDraft {
+		if f.Bytes()*draftSizeRatio <= largest {
+			addDraft(f)
+		} else {
+			addGGUF(f)
 		}
 	}
 
@@ -186,8 +234,7 @@ func (r *Repo) group() {
 	}
 	for _, v := range r.Variants {
 		if seen[v.Name] > 1 {
-			v.Name = strings.TrimSuffix(path.Base(v.FirstPath()), ".gguf")
-			v.Name = shardRe.ReplaceAllString(v.Name+".gguf", "")
+			v.Name = strings.TrimSuffix(shardRe.ReplaceAllString(path.Base(v.FirstPath()), ""), ".gguf")
 		}
 	}
 
@@ -465,11 +512,13 @@ func (r *Repo) loadGGUF(ctx context.Context, v *Variant, prog Progress) error {
 	}
 	// llama.cpp block_count may include nextn layers; tensors at blk >= Layers are draft.
 	b := model.NewBuilder(arch.Layers)
+	b.LazyLookup = model.LazyLookupArch(arch.ModelType)
 	for _, gf := range files {
 		for _, t := range gf.Tensors {
 			b.Add(t.Name, t.Type.String(), t.Params(), t.Bytes)
 		}
 	}
+	b.W.Unloaded = b.W.Groups[model.GroupDraft].Bytes // MTP layers: skipped unless load_mtp
 	v.Arch = arch
 	v.Weights = b.W
 	v.loaded = true
@@ -490,6 +539,35 @@ func (r *Repo) LoadExtra(ctx context.Context, e Extra) (*model.Weights, *model.A
 		b.Add(t.Name, t.Type.String(), t.Params(), t.Bytes)
 	}
 	return b.W, a, nil
+}
+
+// LoadExtraArch reads the header of an add-on GGUF once and remembers its
+// architecture, so that a draft model's own KV cache can be sized.
+func (r *Repo) LoadExtraArch(ctx context.Context, e Extra) (*model.Arch, error) {
+	if a := r.ExtraArch(e.Path); a != nil {
+		return a, nil
+	}
+	_, a, err := r.LoadExtra(ctx, e)
+	if err != nil {
+		return nil, err
+	}
+	r.extraMu.Lock()
+	defer r.extraMu.Unlock()
+	if r.extraArch == nil {
+		r.extraArch = map[string]*model.Arch{}
+	}
+	r.extraArch[e.Path] = a
+	return a, nil
+}
+
+// ExtraArch returns the architecture LoadExtraArch read for path, or nil.
+func (r *Repo) ExtraArch(path string) *model.Arch {
+	if r == nil {
+		return nil
+	}
+	r.extraMu.Lock()
+	defer r.extraMu.Unlock()
+	return r.extraArch[path]
 }
 
 // ArchFor returns the best architecture description for a variant.

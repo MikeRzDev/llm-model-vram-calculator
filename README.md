@@ -9,18 +9,21 @@ only the file **headers**, using HTTP range requests, so it downloads no weights
 
 - **Weights by group:** attention/dense, routed MoE experts, token embeddings, engram/PLE
   lookup tables, output head, vision encoder, MTP/draft heads. Sizes come from the real tensor sizes.
-- **KV cache** at your context length, number of parallel sequences and cache type. It handles:
+- **KV cache** at your context length, number of parallel sequences and cache type, laid out the way llama.cpp allocates it. It handles:
   - GQA/MQA
-  - MLA (DeepSeek V2/V3)
-  - sliding-window layers (Gemma, gpt-oss)
-  - hybrid recurrent layers (Qwen3-Next, Mamba)
+  - MLA (DeepSeek V2/V3, GLM), including older conversions that cache full keys and values
+  - sliding-window layers (Gemma 2/3/4, gpt-oss, Llama 4), with the per-architecture defaults
+  - hybrid recurrent layers and their state (Qwen3-Next / 3.5, Mamba, RWKV, LFM2, Kimi, Nemotron-H)
   - KV-shared layers
-  - DeepSeek-V4 compressed sparse attention
-- **Compute buffer**, a heuristic, plus GPU runtime overhead.
-- **Fit on your hardware.** It auto-detects NVIDIA GPUs, Apple Silicon unified memory and RAM, and you can edit the values. The tool places each part the way llama.cpp does:
-  1. embeddings and lookup tables stay in RAM;
+  - sparse-attention indexer caches (GLM 5, DeepSeek V3.2, Mistral Large 4, MiniMax M3, Kimi K3.1)
+  - DeepSeek-V4 / V4.1 compressed sparse attention
+- **Compute buffer**, a heuristic fitted to llama-server logs, plus GPU runtime overhead.
+- **Fit on your hardware.** It auto-detects NVIDIA GPUs, Apple Silicon unified memory (it asks Metal for the real GPU limit) and RAM, and you can edit the values. The tool places each part the way llama.cpp does:
+  1. embeddings and lookup tables stay in RAM; lookup tables over 4 GiB are read from disk on demand and take none;
   2. KV cache and attention go to the GPU;
-  3. then experts (`--n-cpu-moe`) or whole layers (`-ngl`) are offloaded.
+  3. then experts (`--n-cpu-moe`) or whole layers (`-ngl`, which counts the output head as a layer) are offloaded.
+
+  A safetensors checkpoint run as stored is placed the way vLLM loads it: everything on the GPU.
 
   It reports the largest context that fits, and suggests a `llama-server` (or `vllm`) command.
 - **Minimum hardware** for a config: the model, quant, context, parallel sequences, KV type and extras. This ignores the local machine. It reports:
@@ -63,9 +66,11 @@ Requires Go 1.23+.
 |---|---|
 | `--quant` | GGUF variant (e.g. `Q4_K_M`, `UD-Q4_K_XL`). Without it, plain/JSON output lists every variant. |
 | `--ctx` | context per sequence: `8192`, `32k`, `1m` |
-| `--kv-type` | KV cache type: `f16`, `bf16`, `f32`, `q8_0`, `fp8`, `q5_1`, `q5_0`, `q4_1`, `q4_0` |
+| `--kv-type` | KV cache type: `f16`, `bf16`, `f32`, `q8_0`, `fp8`, `q5_1`, `q5_0`, `q4_1`, `q4_0`, `iq4_nl` |
 | `--parallel` | concurrent sequences (llama.cpp `-np`) |
-| `--vram`, `--ram`, `--gpus` | override detected hardware (GiB). `--vram 0` means CPU only. |
+| `--ubatch` | physical batch size (llama.cpp `-ub`, default 512); the compute buffer and sliding-window caches grow with it |
+| `--vram`, `--ram`, `--gpus` | override detected hardware (GiB). `--vram` is the total over all cards and `--vram 0` means CPU only. `--gpus` above 1 means discrete cards. |
+| `--gpu-overhead` | runtime overhead per discrete GPU in GiB (default 0.5; a headless RTX 3090 measured 0.31 to 0.34) |
 | `--unified` / `--discrete` | force the Apple-Silicon unified-memory model on or off |
 | `--mmproj`, `--draft`, `--lookup Q6_K` | include a vision projector or draft model, or swap in an alternate engram table |
 | `--what-if` | re-quantize a safetensors checkpoint hypothetically (BF16 … IQ1_S) |
@@ -108,9 +113,10 @@ Requires Go 1.23+.
 | very fast | H100 80 GB SXM, as many as needed to fit (up to 8) |
 | yours | the hardware in the settings |
 
-- **Generation** is memory-bandwidth bound. Each token reads the active weights plus the sequence's KV cache: bytes on the GPU ÷ GPU bandwidth, plus bytes in RAM ÷ RAM bandwidth, plus a fixed cost per token for each layer. MoE models count only the active experts. Speed is shown at an empty and at a full context, because the KV read grows with the context.
-- **Prompt processing** is compute bound: 2 FLOPs per active parameter per token. Weights left in RAM are copied over PCIe for every `-ub` batch.
-- Efficiency factors are calibrated against published llama.cpp numbers. For example, Qwen3-8B Q4 on an RTX 4090 comes out at about 125 tok/s. Expect about ±30%. With `-np N`, total throughput is higher than the single-sequence figure.
+- **Generation** is memory-bandwidth bound. Each token reads the active weights plus the sequence's KV cache: bytes on the GPU ÷ GPU bandwidth, plus bytes in RAM ÷ RAM bandwidth, plus a fixed cost per token for each layer. MoE models count only the active experts. Speed is shown at an empty and at a full context: a byte of KV costs about 2.5 times a byte of weights, so a full context is clearly slower.
+- **Prompt processing** is compute bound: 2 FLOPs per active parameter per token, plus a fixed cost per batch. The output head is not counted (it runs for the last token only), and neither are layers that reuse earlier KV (Gemma 3n / 4). Weights left in RAM are copied over PCIe for every `-ub` batch. Several GPUs do not multiply it.
+- The constants are fitted to llama-bench runs: the llama.cpp scoreboards for NVIDIA and Apple GPUs, and runs of build b12803 on an RTX 3090, an M3 Max and an i9-13900K (all within 16%). The GPU table holds the rate llama.cpp reaches on each card, not datasheet figures; HBM cards such as the A100 and H100 reach about half their nominal bandwidth. Expect about ±30% elsewhere. With `-np N`, total throughput is higher than the single-sequence figure.
+- Chip names are matched exactly: a laptop GPU, or a card that is not in the table, gets a stated default until you set `--gpu-bw`.
 
 ## Machine quotes
 
@@ -182,12 +188,16 @@ vramcalc checks for `uv` and the browser when live prices are on. If one is miss
 
 ## Accuracy notes
 
-- **Weights are exact.** They are summed from tensor headers. For checkpoints, parameter counts account for FP4/MXFP4 packing.
-- **KV cache is exact** for the standard layouts, and matches llama.cpp's
-  `KV self size`: for example, Llama-3.1-8B at 128K and f16 is 16.0 GiB.
-- **DeepSeek-V4/V4.1 KV follows the DeepSeek reference implementation.** Every layer keeps a 128-token window, and only the KV-source layers store compressed KV plus indexer keys. Inference engines may lay it out differently, so the result is marked approximate.
-- **The compute buffer is a heuristic.** It assumes flash attention and the default `-ub 512`.
-- **Engram/PLE lookup tables** are read sparsely, a few rows per token. If the model only fits without them resident, the tool says so: with mmap, llama.cpp can leave them on SSD.
+Checked against llama.cpp b12803 (November 2026) by loading models and reading its own buffer sizes, `nvidia-smi` and process memory: on an Apple M3 Max (Metal), on one and two RTX 3090s (CUDA) and CPU-only, with models of 2B to 8B at Q8_0, contexts of 2K to 128K, 1 to 4 sequences, three cache types and `-ub` 128 to 2048.
+
+- **Weights are exact.** They are summed from tensor headers. For checkpoints, parameter counts account for FP4/MXFP4 and bitsandbytes 4-bit packing.
+- **KV cache is exact**: it equalled llama.cpp's allocation in all 91 measured configurations, and the test suite holds the metadata of 29 real models with the size llama.cpp allocates for each. Llama-3.1-8B at 128K and f16 is 16.0 GiB. This is the layout with one cache per sequence, which the suggested command asks for with `-np`; without `-np`, llama-server opens four slots on a shared cache and sliding-window models use more.
+- **The compute buffer is a heuristic**, within about 50 MiB of the logged size on one device and a little high. It assumes flash attention (llama.cpp's default). Layers split over two GPUs need several times more, because each GPU holds its own buffer and attention masks: at 262K on two cards that is close to 4 GiB.
+- **Total memory**: on Apple Silicon the predicted total was within 4% of the resident memory. On an RTX 3090 the predicted VRAM was 2 to 11% above `nvidia-smi`, mostly the per-GPU overhead default. CPU-only RAM was within 7%.
+- **`-ngl`** counts the output head as a layer and offloads it first; the planner and the suggested command follow that.
+- **Engram / per-layer lookup tables** over 4 GiB are read from disk on demand by llama.cpp and are not counted as RAM. Smaller ones are resident by default; `-lzm on` makes llama.cpp read those on demand too, and the tool says so when that is what makes a model fit.
+- **MTP layers stored in a GGUF** are not loaded by llama.cpp unless asked, and are not counted. A separate draft model is counted with its own KV cache.
+- **Not modelled:** a LoRA adapter, the extra compute buffer llama.cpp reserved on the second card when Gemma 4 was split over two GPUs (about 1.8 GiB), llama-server's prompt cache and context checkpoints, and running without flash attention.
 
 ## Tests
 
@@ -195,3 +205,5 @@ vramcalc checks for `uv` and the browser when live prices are on. If one is miss
 go test ./...                                  # offline unit tests
 VRAMCALC_NET=1 go test ./internal/calc/ -v     # also hits huggingface.co
 ```
+
+`internal/estimate/testdata/kv_fixtures.json` holds the metadata of real models and the cache sizes llama.cpp allocates for them; `internal/estimate` and `internal/planner` also pin the sizes measured on the machines above.

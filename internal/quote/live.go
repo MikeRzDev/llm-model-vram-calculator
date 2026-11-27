@@ -197,7 +197,9 @@ Reply with only: {"picks": [{"part": "j0", "listing": "L3"}, {"part": "j1", "lis
 		if c == nil {
 			continue // not a listing of this part: ignore
 		}
-		if q.Currency == "" {
+		if code := browse.NormalizeCurrency(q.Currency); code != "" {
+			q.Currency = code // the model may answer "US$" or "usd"
+		} else {
 			q.Currency = c.currency
 		}
 		if !strings.EqualFold(c.currency, q.Currency) {

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"vramcalc/internal/browse"
 	"vramcalc/internal/calc"
 	"vramcalc/internal/hw"
 	"vramcalc/internal/report"
@@ -43,21 +44,11 @@ func (n *Num) UnmarshalJSON(b []byte) error {
 		if err := json.Unmarshal(b, &str); err != nil {
 			return err
 		}
-		s = nonNumeric.ReplaceAllString(str, "")
-		comma, dot := strings.LastIndex(s, ","), strings.LastIndex(s, ".")
-		switch {
-		case comma >= 0 && dot >= 0 && comma > dot: // "1.299,50"
-			s = strings.ReplaceAll(s, ".", "")
-			s = strings.Replace(s, ",", ".", 1)
-		case comma >= 0 && dot < 0 && strings.Count(s, ",") == 1 && len(s)-comma == 3: // "45,50"
-			s = strings.Replace(s, ",", ".", 1)
-		default: // "1,299.00"
-			s = strings.ReplaceAll(s, ",", "")
-		}
-		if s == "" {
-			*n = 0
-			return nil
-		}
+		// Any locale, with or without a currency or a remark around it. A
+		// string with no amount in it counts as unpriced, not as an error.
+		f, _ := browse.ParseAmount(str)
+		*n = Num(f)
+		return nil
 	}
 	f, err := strconv.ParseFloat(s, 64)
 	if err != nil {
@@ -88,6 +79,7 @@ type Build struct {
 	Title     string `json:"title"`
 	Parts     []Part `json:"parts"`
 	Total     Num    `json:"total"`
+	Unpriced  int    `json:"unpriced_parts,omitempty"` // parts without a price, left out of Total
 	Speed     string `json:"expected_speed,omitempty"`
 	Rationale string `json:"rationale,omitempty"`
 }
@@ -110,7 +102,8 @@ func Prompt(r Request, browses bool) string {
 	res := r.Result
 	ms := res.MinSpec
 	var b strings.Builder
-	gib := func(x int64) string { return fmt.Sprintf("%.1f GiB", float64(x)/hw.GB) }
+	// Requirements are minimums: round them up, never to the nearest.
+	gib := func(x int64) string { return fmt.Sprintf("%.1f GiB", math.Ceil(float64(x)/hw.GB*10)/10) }
 	fmt.Fprintf(&b, "Quote two complete machines that can run this local LLM configuration, for a buyer in %s.\n\n", r.Country)
 	fmt.Fprintf(&b, "## Model\n- %s, variant %s (%s format), %s parameters\n", res.Repo, res.Variant, res.Format, report.Params(res.Params))
 	if res.Quant != "" {
@@ -122,7 +115,7 @@ func Prompt(r Request, browses bool) string {
 	}
 	fmt.Fprintf(&b, "- run config: context %d tokens × %d parallel sequence(s), KV cache %s\n", res.Settings.Context, res.Settings.Parallel, res.Settings.KVType)
 	fmt.Fprintf(&b, "- memory needed: %s weights + %s KV cache + %s compute buffer = %s\n\n",
-		gib(res.WeightBytes+res.MMProjBytes+res.DraftBytes), gib(res.KV.TotalBytes), gib(res.Compute), gib(res.Total))
+		gib(res.WeightBytes-res.LazyBytes-res.UnloadedBytes+res.MMProjBytes+res.DraftBytes), gib(res.KV.TotalBytes+res.DraftContext), gib(res.Compute), gib(res.Total))
 
 	b.WriteString("## Minimum hardware (computed exactly; RAM figures already leave room for the OS)\n")
 	if ms.FullGPU.VRAM > 0 {
@@ -291,9 +284,13 @@ func Parse(reply string) (*Quote, error) {
 // and fills missing quantities.
 func (b *Build) normalize() {
 	var sum float64
+	b.Unpriced = 0
 	for i := range b.Parts {
 		if b.Parts[i].Qty <= 0 {
 			b.Parts[i].Qty = 1
+		}
+		if b.Parts[i].UnitPrice <= 0 {
+			b.Unpriced++ // not free: the total below leaves it out
 		}
 		sum += float64(b.Parts[i].Qty) * float64(b.Parts[i].UnitPrice)
 	}

@@ -42,7 +42,7 @@ func TestMinSpecsDense(t *testing.T) {
 	w := synth(32, G/4, 0, G/2, G/2) // 8 GiB layers + 0.5 embed + 0.5 output
 	kv := synthKV(32, G/32)          // 1 GiB
 	compute := int64(G / 4)
-	in := Input{Variant: &source.Variant{Weights: w}}
+	in := Input{Variant: &source.Variant{Format: source.FormatGGUF, Weights: w}}
 	s := Settings{GPUOverhead: G / 2}
 	ms := minSpecs(in, s, w, kv, compute)
 
@@ -54,22 +54,23 @@ func TestMinSpecsDense(t *testing.T) {
 	if p := planAt(in, s, w, kv, compute, hw.Hardware{VRAM: ms.FullGPU.VRAM - mib, GPUs: 1}); p.Verdict == planner.FitsGPU {
 		t.Errorf("1 MiB less still fits fully on GPU: not minimal")
 	}
-	if ms.FullGPU.RAM < G/2 || ms.FullGPU.RAM > G {
-		t.Errorf("full GPU RAM = %d, want embeddings / (1 - reserve)", ms.FullGPU.RAM)
+	if want := int64(G/2 + planner.MinOSReserve); ms.FullGPU.RAM != want {
+		t.Errorf("full GPU RAM = %d, want embeddings + 1 GiB for the OS (%d)", ms.FullGPU.RAM, want)
 	}
 	if ms.ExpertOffload != nil {
 		t.Errorf("dense model got an expert-offload tier")
 	}
+	// CPU only: everything in RAM, plus the OS share (8%, at least 1 GiB).
 	total := w.Total().Bytes + kv.TotalBytes + compute
-	if ms.CPURAM < total || ms.CPURAM > int64(float64(total)/(1-planner.OSReserve))+mib {
-		t.Errorf("CPU RAM = %d for total %d", ms.CPURAM, total)
+	if want := total + planner.MinOSReserve; ms.CPURAM < want || ms.CPURAM > want+mib {
+		t.Errorf("CPU RAM = %d for total %d, want %d", ms.CPURAM, total, want)
 	}
 	// 10.25 GiB: smallest single card is 12 GB, and 2× 8 GB also works.
 	opts := ms.DisplayOptions()
-	if len(opts) == 0 || opts[0].Count != 1 || opts[0].PerGPU != 12*G {
+	if len(opts) == 0 || opts[0].Count != 1 || opts[0].GB != 12 {
 		t.Fatalf("display options = %+v", opts)
 	}
-	if len(opts) < 2 || opts[1].PerGPU != 8*G || opts[1].Count != 2 {
+	if len(opts) < 2 || opts[1].GB != 8 || opts[1].Count != 2 {
 		t.Errorf("multi-GPU option = %+v", opts)
 	}
 	// Apple: 9.75 GiB working set (no per-GPU overhead) <= 2/3 of 16 GB.
@@ -88,7 +89,7 @@ func TestMinSpecsMoE(t *testing.T) {
 	w := synth(40, G/8, 2*G, G/2, G/2) // 5 GiB dense, 80 GiB experts
 	kv := synthKV(40, G/40)
 	compute := int64(G / 2)
-	in := Input{Variant: &source.Variant{Weights: w}}
+	in := Input{Variant: &source.Variant{Format: source.FormatGGUF, Weights: w}}
 	s := Settings{GPUOverhead: G / 2}
 	ms := minSpecs(in, s, w, kv, compute)
 
@@ -113,7 +114,7 @@ func TestMinSpecsMoE(t *testing.T) {
 	}
 	// ~87.5 GiB needs a 96 GB card, or 2× 48 GB.
 	opts := ms.DisplayOptions()
-	if len(opts) < 2 || opts[0].PerGPU != 96*G || opts[1].PerGPU != 80*G || opts[1].Count != 2 {
+	if len(opts) < 2 || opts[0].GB != 96 || opts[1].GB != 80 || opts[1].Count != 2 {
 		t.Errorf("display options = %+v", opts)
 	}
 }
@@ -127,5 +128,26 @@ func TestSearchMin(t *testing.T) {
 	}
 	if got := searchMin(G, func(int64) bool { return true }); got != mib {
 		t.Errorf("always true: %d", got)
+	}
+}
+
+func TestCardsUseReportedMemory(t *testing.T) {
+	// 46 GiB needed on the GPU: an L40S (46068 MiB) is too small, an RTX
+	// A6000 (49140 MiB) is not, though both are sold as 48 GB.
+	w := synth(40, G, 0, G/2, G/2) // 40 GiB of layers + 0.5 output
+	kv := synthKV(40, G/10)        // 4 GiB
+	in := Input{Variant: &source.Variant{Format: source.FormatGGUF, Weights: w}}
+	ms := minSpecs(in, Settings{GPUOverhead: G / 2}, w, kv, G/2)
+	var l40s, a6000 int
+	for _, o := range ms.GPUOptions {
+		switch o.Card {
+		case "48 GB (L40S / A40)":
+			l40s = o.Count
+		case "48 GB (RTX A6000)":
+			a6000 = o.Count
+		}
+	}
+	if a6000 != 1 || l40s == 1 {
+		t.Errorf("45.5 GiB on GPU: %d L40S, %d RTX A6000 (want 2+ and 1)", l40s, a6000)
 	}
 }

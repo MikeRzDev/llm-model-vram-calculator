@@ -41,7 +41,7 @@ func Money(v float64, currency string) string {
 	for i := len(s) - 3; i > 0; i -= 3 {
 		s = s[:i] + "," + s[i:]
 	}
-	if cents > 0 && whole < 10000 {
+	if cents > 0 {
 		s += fmt.Sprintf(".%02d", cents)
 	}
 	if neg {
@@ -101,7 +101,11 @@ func (q *Quote) Write(w io.Writer) {
 			}
 			fmt.Fprintf(tw, "  %s\t%s\t%s%s%s\n", p.Category, price, qty, p.Item, ref)
 		}
-		fmt.Fprintf(tw, "  Total\t%s\t\n", Money(float64(b.Total), q.Currency))
+		total := Money(float64(b.Total), q.Currency)
+		if b.Unpriced > 0 {
+			total += fmt.Sprintf("  (without %d unpriced part(s))", b.Unpriced)
+		}
+		fmt.Fprintf(tw, "  Total\t%s\t\n", total)
 		tw.Flush()
 		for i, s := range sources {
 			fmt.Fprintf(w, "    [%d] %s\n", i+1, s)

@@ -106,3 +106,73 @@ func TestLineWriter(t *testing.T) {
 		t.Errorf("%q", got)
 	}
 }
+
+func TestParseAmount(t *testing.T) {
+	for in, want := range map[string]float64{
+		"1,299.00":                  1299,
+		"1.299,50 €":                1299.5,
+		"1 299,50":                  1299.5,
+		"1'299.50":                  1299.5,
+		"Fr. 1'299.50":              1299.5,
+		"₹1,29,900":                 129900,
+		"1,299":                     1299,
+		"1.299":                     1299,
+		"1.299 €":                   1299,
+		"1.299.000":                 1299000,
+		"1.299,-":                   1299,
+		"1.299,00 kr.":              1299,
+		"45,5":                      45.5,
+		"45,50":                     45.5,
+		"0.999":                     0.999,
+		"487.99":                    487.99,
+		"Rs. 54,990":                54990,
+		"approx. 1,299":             1299,
+		"1299 (2 units)":            1299,
+		"450 (x2)":                  450,
+		"1,299 USD (RTX 4090 24GB)": 1299,
+		"1e3":                       1000,
+		"$599 99":                   599.99,
+		"2 499 kr":                  2499,
+		"12 345 678":                12345678,
+		"1 299,00 €":                1299,
+	} {
+		if got, ok := ParseAmount(in); !ok || got != want {
+			t.Errorf("ParseAmount(%q) = %v (%v), want %v", in, got, ok, want)
+		}
+	}
+	if _, ok := ParseAmount("call for price"); ok {
+		t.Error("text without an amount parsed")
+	}
+}
+
+func TestParsePriceCurrenciesAndSavings(t *testing.T) {
+	cases := []struct {
+		text, def string
+		price     float64
+		cur       string
+	}{
+		{"US $599.00", "EUR", 599, "USD"},
+		{"C $599.00", "USD", 599, "CAD"},
+		{"AU $599.00", "USD", 599, "AUD"},
+		{"MX$24,999", "USD", 24999, "MXN"},
+		{"R$ 1.299,90", "USD", 1299.9, "BRL"},
+		{"CN¥9,999", "USD", 9999, "CNY"},
+		{"¥9,999", "USD", 9999, "JPY"},
+		{"1.299,50 €", "USD", 1299.5, "EUR"},
+		{"487.99", "USD", 487.99, "USD"},
+		{"Save $200.00 $1,799.00", "USD", 1799, "USD"},
+		{"Was $1,999.00 Now $1,799.00", "USD", 1799, "USD"},
+		{"$1,799.00", "USD", 1799, "USD"},
+	}
+	for _, c := range cases {
+		price, cur, ok := ParsePrice(c.text, "", c.def)
+		if !ok || price != c.price || cur != c.cur {
+			t.Errorf("ParsePrice(%q) = %v %s (%v), want %v %s", c.text, price, cur, ok, c.price, c.cur)
+		}
+	}
+	for in, want := range map[string]string{"US$": "USD", "usd": "USD", "€": "EUR", "C$": "CAD", "": "", "dollars": ""} {
+		if got := NormalizeCurrency(in); got != want {
+			t.Errorf("NormalizeCurrency(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
