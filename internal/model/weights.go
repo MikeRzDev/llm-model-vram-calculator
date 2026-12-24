@@ -147,9 +147,7 @@ func (w *Weights) Requantize(body, output, embed float64) *Weights {
 	}
 	c.DTypes = nil
 	c.LazyBytes, c.LazyCapable = 0, 0
-	if c.Unloaded > 0 {
-		c.Unloaded = c.Groups[GroupDraft].Bytes
-	}
+	c.Unloaded = c.Groups[GroupDraft].Bytes // the result is a GGUF: see Unloaded
 	return c
 }
 
@@ -248,7 +246,7 @@ func (b *Builder) Add(name, dtype string, elems, bytes int64) {
 	}
 	if g == GroupDense || g == GroupExperts {
 		n := strings.TrimPrefix(strings.TrimPrefix(name, "model."), "language_model.")
-		if l := LayerOf(n); l >= 0 && l < 4096 {
+		if l := LayerOf(n); l >= 0 && l < maxLayers {
 			for len(b.W.Layers) <= l {
 				b.W.Layers = append(b.W.Layers, LayerStat{})
 			}

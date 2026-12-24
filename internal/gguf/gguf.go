@@ -41,6 +41,15 @@ const (
 	maxKeptStringArray = 256  // string arrays longer than this are skipped
 )
 
+// Limits on what a header may claim. The files come from anyone's repo, so
+// no length in them is trusted before it is checked.
+const (
+	maxHeader   = 256 << 20 // bytes; real headers, tokenizer included, are some tens of MiB
+	maxNesting  = 8         // arrays of arrays
+	maxPrealloc = 1 << 16   // entries reserved ahead for a claimed count
+	maxElements = 1 << 56   // of one tensor: far above any real one, and its byte size cannot overflow
+)
+
 const (
 	tUint8 = iota
 	tInt8
@@ -63,12 +72,27 @@ var scalarSize = map[uint32]int64{
 }
 
 type reader struct {
-	br  *bufio.Reader
-	pos int64
-	ver uint32
+	br    *bufio.Reader
+	pos   int64
+	limit int64 // where the header has to end: the file size, or maxHeader
+	ver   uint32
+}
+
+// need checks that n more bytes can be part of the header.
+func (r *reader) need(n uint64) error {
+	if n <= uint64(r.limit-r.pos) {
+		return nil
+	}
+	if r.limit == maxHeader {
+		return fmt.Errorf("the header is longer than %d MiB", maxHeader>>20)
+	}
+	return fmt.Errorf("the file ends inside its header: %w", io.ErrUnexpectedEOF)
 }
 
 func (r *reader) read(n int) ([]byte, error) {
+	if err := r.need(uint64(n)); err != nil {
+		return nil, err
+	}
 	b := make([]byte, n)
 	if _, err := io.ReadFull(r.br, b); err != nil {
 		return nil, err
@@ -77,20 +101,13 @@ func (r *reader) read(n int) ([]byte, error) {
 	return b, nil
 }
 
-func (r *reader) skip(n int64) error {
-	for n > 0 {
-		chunk := n
-		if chunk > 1<<30 {
-			chunk = 1 << 30
-		}
-		d, err := r.br.Discard(int(chunk))
-		r.pos += int64(d)
-		if err != nil {
-			return err
-		}
-		n -= chunk
+func (r *reader) skip(n uint64) error {
+	if err := r.need(n); err != nil {
+		return err
 	}
-	return nil
+	d, err := r.br.Discard(int(n))
+	r.pos += int64(d)
+	return err
 }
 
 func (r *reader) u32() (uint32, error) {
@@ -123,8 +140,8 @@ func (r *reader) str() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if n > 1<<28 {
-		return "", fmt.Errorf("string length %d too large", n)
+	if err := r.need(n); err != nil {
+		return "", fmt.Errorf("string length %d: %w", n, err)
 	}
 	b, err := r.read(int(n))
 	if err != nil {
@@ -138,7 +155,10 @@ func (r *reader) skipStr() error {
 	if err != nil {
 		return err
 	}
-	return r.skip(int64(n))
+	if err := r.skip(n); err != nil {
+		return fmt.Errorf("string length %d: %w", n, err)
+	}
+	return nil
 }
 
 func (r *reader) scalar(t uint32) (any, error) {
@@ -178,8 +198,9 @@ func (r *reader) scalar(t uint32) (any, error) {
 }
 
 // value reads a value of type t. Large arrays are skipped and returned as
-// ArrayInfo so that callers still know their length.
-func (r *reader) value(t uint32) (any, error) {
+// ArrayInfo so that callers still know their length. depth counts the arrays
+// around the value.
+func (r *reader) value(t uint32, depth int) (any, error) {
 	switch t {
 	case tString:
 		return r.str()
@@ -192,6 +213,12 @@ func (r *reader) value(t uint32) (any, error) {
 		if err != nil {
 			return nil, err
 		}
+		if err := r.need(n); err != nil { // every element takes a byte or more
+			return nil, fmt.Errorf("array of %d elements: %w", n, err)
+		}
+		if depth++; depth > maxNesting {
+			return nil, fmt.Errorf("arrays nested more than %d deep", maxNesting)
+		}
 		switch {
 		case et == tString && n > maxKeptStringArray:
 			for i := uint64(0); i < n; i++ {
@@ -203,7 +230,7 @@ func (r *reader) value(t uint32) (any, error) {
 		case et == tArray:
 			out := make([]any, 0, min(n, maxKeptArray))
 			for i := uint64(0); i < n; i++ {
-				v, err := r.value(tArray)
+				v, err := r.value(tArray, depth)
 				if err != nil {
 					return nil, err
 				}
@@ -217,14 +244,14 @@ func (r *reader) value(t uint32) (any, error) {
 			if !ok {
 				return nil, fmt.Errorf("unknown array element type %d", et)
 			}
-			if err := r.skip(int64(n) * sz); err != nil {
+			if err := r.skip(n * uint64(sz)); err != nil {
 				return nil, err
 			}
 			return ArrayInfo{ElemType: et, Len: int64(n)}, nil
 		}
 		out := make([]any, 0, n)
 		for i := uint64(0); i < n; i++ {
-			v, err := r.value(et)
+			v, err := r.value(et, depth)
 			if err != nil {
 				return nil, err
 			}
@@ -245,11 +272,11 @@ type ArrayInfo struct {
 // Read parses a GGUF header from ra. fileSize is the total file size (used to
 // size the last tensor); pass 0 if unknown.
 func Read(ra io.ReaderAt, fileSize int64) (*File, error) {
-	limit := fileSize
-	if limit <= 0 {
-		limit = math.MaxInt64
+	limit := int64(maxHeader)
+	if fileSize > 0 {
+		limit = min(limit, fileSize)
 	}
-	r := &reader{br: bufio.NewReaderSize(io.NewSectionReader(ra, 0, limit), 1<<20)}
+	r := &reader{br: bufio.NewReaderSize(io.NewSectionReader(ra, 0, limit), 1<<20), limit: limit}
 	magic, err := r.read(4)
 	if err != nil {
 		return nil, fmt.Errorf("read magic: %w", err)
@@ -274,7 +301,7 @@ func Read(ra io.ReaderAt, fileSize int64) (*File, error) {
 	if nTensors > 1<<24 || nKV > 1<<24 {
 		return nil, fmt.Errorf("implausible GGUF counts (tensors=%d kv=%d)", nTensors, nKV)
 	}
-	f := &File{Version: r.ver, Metadata: make(map[string]any, nKV)}
+	f := &File{Version: r.ver, Metadata: make(map[string]any, min(nKV, maxPrealloc))}
 	for i := uint64(0); i < nKV; i++ {
 		key, err := r.str()
 		if err != nil {
@@ -284,13 +311,13 @@ func Read(ra io.ReaderAt, fileSize int64) (*File, error) {
 		if err != nil {
 			return nil, err
 		}
-		v, err := r.value(t)
+		v, err := r.value(t, 0)
 		if err != nil {
 			return nil, fmt.Errorf("kv %q: %w", key, err)
 		}
 		f.Metadata[key] = v
 	}
-	f.Tensors = make([]Tensor, 0, nTensors)
+	f.Tensors = make([]Tensor, 0, min(nTensors, maxPrealloc))
 	for i := uint64(0); i < nTensors; i++ {
 		name, err := r.str()
 		if err != nil {
@@ -304,11 +331,16 @@ func Read(ra io.ReaderAt, fileSize int64) (*File, error) {
 			return nil, fmt.Errorf("tensor %q has %d dims", name, nd)
 		}
 		dims := make([]int64, nd)
+		elems := uint64(1)
 		for d := range dims {
 			v, err := r.count()
 			if err != nil {
 				return nil, err
 			}
+			if v > maxElements || v > 0 && elems > maxElements/v {
+				return nil, fmt.Errorf("tensor %q: implausible dimension %d", name, v)
+			}
+			elems *= v
 			dims[d] = int64(v)
 		}
 		tt, err := r.u32()
@@ -323,9 +355,17 @@ func Read(ra io.ReaderAt, fileSize int64) (*File, error) {
 	}
 	align := int64(32)
 	if a, ok := f.Metadata["general.alignment"].(int64); ok && a > 0 {
+		if a > 1<<30 {
+			return nil, fmt.Errorf("implausible alignment %d", a)
+		}
 		align = a
 	}
 	f.DataStart = (r.pos + align - 1) / align * align
+	for _, t := range f.Tensors {
+		if t.Offset < 0 || fileSize > 0 && t.Offset > fileSize-f.DataStart {
+			return nil, fmt.Errorf("the data of tensor %q is outside the file: it is corrupted or incomplete", t.Name)
+		}
+	}
 	f.sizeTensors(fileSize)
 	return f, nil
 }

@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -156,9 +157,11 @@ func main() {
 		fail(err)
 	}
 	client := hf.NewClient(o.token)
-	qs, err := quoteSettings(fs, o)
-	if err != nil {
-		fail(err)
+	var qs quote.Settings
+	if !estimateOnly(o) { // an estimate does not need the quote setup, even a broken one
+		if qs, err = quoteSettings(fs, o); err != nil {
+			fail(err)
+		}
 	}
 	if o.browserSetup {
 		if err := browserSetup(); err != nil {
@@ -202,7 +205,7 @@ func main() {
 	}
 	if !o.jsonOut && !o.plain {
 		tcfg := tui.Config{URL: url, Client: client, Settings: settings, Quant: o.quant, Rev: o.rev,
-			Quote: qs, Setup: o.setup}
+			MMProj: o.mmproj, Draft: o.draft, Lookup: o.lookup, Quote: qs, Setup: o.setup}
 		if o.timeoutSet {
 			tcfg.QuoteTimeout = o.llmTimeout // else the saved timeout or the default
 		}
@@ -214,11 +217,18 @@ func main() {
 	if url == "" {
 		fail(errors.New("a model URL is required with --json/--plain"))
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	// Every way of being told to stop ends a running agent too.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
 	if err := runBatch(ctx, client, url, o, settings); err != nil {
 		fail(err)
 	}
+}
+
+// estimateOnly reports whether the run prints an estimate and nothing else:
+// no TUI, no quote, no model setup.
+func estimateOnly(o options) bool {
+	return (o.plain || o.jsonOut || o.minSpecs || o.speed) && o.quoteCountry == "" && !o.saveLLM && !o.llmModels && !o.browserSetup
 }
 
 // quoteSettings merges the saved quote setup with the flags given.
@@ -285,9 +295,9 @@ func fail(err error) {
 	os.Exit(1)
 }
 
-// ParseTokens parses "8192", "32k", "1m".
-func parseTokens(s string) (int, error) {
-	s = strings.ToLower(strings.TrimSpace(s))
+// parseTokens parses "8192", "32k", "1m".
+func parseTokens(raw string) (int, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
 	mult := 1
 	switch {
 	case strings.HasSuffix(s, "k"):
@@ -298,12 +308,25 @@ func parseTokens(s string) (int, error) {
 	f, err := strconv.ParseFloat(s, 64)
 	n := f * float64(mult)
 	if err != nil || math.IsNaN(n) || n < 1 || n > 1<<31 {
-		return 0, fmt.Errorf("invalid context length %q (want a number of tokens such as 8192, 32k or 1m)", s)
+		return 0, fmt.Errorf("invalid context length %q (want a number of tokens such as 8192, 32k or 1m)", raw)
 	}
 	return int(n), nil
 }
 
+// maxGiB bounds the sizes and bandwidths taken from flags (1 PiB), so that
+// no typo or "inf" overflows a byte count.
+const maxGiB = 1 << 20
+
 func buildSettings(o options) (calc.Settings, error) {
+	for name, v := range map[string]float64{"vram": o.vram, "ram": o.ram, "gpu-overhead": o.overhead,
+		"gpu-bw": o.gpuBW, "ram-bw": o.ramBW, "kv-bytes-per-token": o.kvPerToken} {
+		if limit := float64(maxGiB); math.IsNaN(v) || v > limit && name != "kv-bytes-per-token" || math.IsInf(v, 0) {
+			return calc.Settings{}, fmt.Errorf("--%s: %v is not a usable number", name, v)
+		}
+	}
+	if o.gpuBW < 0 || o.ramBW < 0 || o.kvPerToken < 0 || o.ubatch < 1 {
+		return calc.Settings{}, errors.New("--gpu-bw, --ram-bw and --kv-bytes-per-token cannot be negative, and --ubatch is at least 1")
+	}
 	ctxLen, err := parseTokens(o.ctx)
 	if err != nil {
 		return calc.Settings{}, err
@@ -431,7 +454,15 @@ func runBatch(ctx context.Context, client *hf.Client, url string, o options, s c
 		}
 		return err
 	}
-	applyExtras(repo, o, &s)
+	warn := func(msg string) {
+		if tty {
+			fmt.Fprint(os.Stderr, "\r\033[K")
+		}
+		fmt.Fprintln(os.Stderr, "vramcalc:", msg)
+	}
+	for _, m := range applyExtras(repo, o, &s) {
+		warn(m)
+	}
 	if s.Draft != nil {
 		// The draft keeps its own KV cache; its header gives the size.
 		if _, err := repo.LoadExtraArch(ctx, *s.Draft); err != nil && tty {
@@ -459,16 +490,25 @@ func runBatch(ctx context.Context, client *hf.Client, url string, o options, s c
 	default:
 		variants = repo.Variants
 	}
+	if len(variants) == 1 {
+		v := variants[0]
+		err = repo.Load(ctx, v, func(stage string, done, total int) {
+			progress(stage+" ("+v.Name+")", done, total)
+		})
+	} else {
+		err = repo.LoadAll(ctx, variants, progress)
+	}
+	if err != nil {
+		if tty {
+			fmt.Fprintln(os.Stderr)
+		}
+		return err
+	}
+	if s.Quant != nil && variants[0].Format == source.FormatGGUF {
+		warn("--what-if is ignored for GGUF files: it re-quantizes a safetensors checkpoint")
+	}
 	var results []calc.Result
 	for _, v := range variants {
-		if err := repo.Load(ctx, v, func(stage string, done, total int) {
-			progress(stage+" ("+v.Name+")", done, total)
-		}); err != nil {
-			if tty {
-				fmt.Fprintln(os.Stderr)
-			}
-			return err
-		}
 		in := calc.Input{Repo: repo, Variant: v, Arch: repo.ArchFor(v)}
 		results = append(results, calc.Run(in, s))
 	}
@@ -511,28 +551,42 @@ func runBatch(ctx context.Context, client *hf.Client, url string, o options, s c
 	return nil
 }
 
-func applyExtras(repo *source.Repo, o options, s *calc.Settings) {
+// applyExtras adds the files --mmproj, --draft and --lookup ask for. It
+// returns what could not be added: the estimate goes on without it.
+func applyExtras(repo *source.Repo, o options, s *calc.Settings) (missing []string) {
 	if o.mmproj {
 		if ms := repo.ExtrasOf(source.ExtraMMProj); len(ms) > 0 {
 			e := ms[len(ms)-1] // largest (usually F16/BF16)
 			s.MMProj = &e
+		} else {
+			missing = append(missing, "--mmproj: this repo has no separate projector file; none is added")
 		}
 	}
 	if o.draft {
 		if ds := repo.ExtrasOf(source.ExtraDraft); len(ds) > 0 {
 			e := ds[0] // smallest
 			s.Draft = &e
+		} else {
+			missing = append(missing, "--draft: this repo has no draft model file; none is added")
 		}
 	}
 	if o.lookup != "" {
+		var names []string
 		for _, e := range repo.ExtrasOf(source.ExtraLookup) {
-			if strings.Contains(strings.ToUpper(e.Name), strings.ToUpper(o.lookup)) {
-				e := e
+			names = append(names, e.Name)
+			if s.LookupAlt == nil && strings.Contains(strings.ToUpper(e.Name), strings.ToUpper(o.lookup)) {
 				s.LookupAlt = &e
-				break
 			}
 		}
+		switch {
+		case s.LookupAlt != nil:
+		case len(names) == 0:
+			missing = append(missing, "--lookup: this repo has no alternate lookup tables; the variant's own are counted")
+		default:
+			missing = append(missing, fmt.Sprintf("--lookup: no lookup table matches %q (there are: %s); the variant's own are counted", o.lookup, strings.Join(names, ", ")))
+		}
 	}
+	return missing
 }
 
 func runQuote(ctx context.Context, o options, r calc.Result, disk int64) error {

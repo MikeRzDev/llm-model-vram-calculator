@@ -70,10 +70,10 @@ func parseGiB(s string) (float64, error) {
 		s = strings.TrimRight(s, "gib")
 	}
 	f, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
-	if err != nil || f < 0 {
+	if f *= mult; err != nil || !(f >= 0 && f <= 1<<20) { // NaN fails both; 1 PiB is plenty
 		return 0, fmt.Errorf("invalid size %q (GiB)", s)
 	}
-	return f * mult, nil
+	return f, nil
 }
 
 func parseTokens(s string) (int, error) {
@@ -86,10 +86,10 @@ func parseTokens(s string) (int, error) {
 		mult, s = 1<<20, strings.TrimSuffix(s, "m")
 	}
 	f, err := strconv.ParseFloat(s, 64)
-	if err != nil || f < 1 {
+	if f *= float64(mult); err != nil || !(f >= 1 && f <= 1<<31) { // NaN fails both
 		return 0, fmt.Errorf("invalid context %q", s)
 	}
-	return int(f * float64(mult)), nil
+	return int(f), nil
 }
 
 func gib(b int64) float64 { return float64(b) / hw.GB }
@@ -345,7 +345,7 @@ func (m *appModel) controls() []control {
 				},
 				set: func(x string) error {
 					f, err := strconv.ParseFloat(strings.TrimSpace(strings.TrimSuffix(strings.ToLower(x), "gb/s")), 64)
-					if err != nil || f < 0 {
+					if err != nil || !(f >= 0 && f <= 1<<20) {
 						return fmt.Errorf("invalid bandwidth %q (GB/s)", x)
 					}
 					*dst = f

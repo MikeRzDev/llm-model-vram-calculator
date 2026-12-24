@@ -90,8 +90,7 @@ const mib = 1 << 20
 func MinSpecs(in Input, s Settings) MinSpec {
 	w := in.Weights(s)
 	kv := estimate.EstimateKV(in.Arch, s.opts())
-	compute := estimate.Compute(in.Arch, s.opts())
-	return minSpecs(in, s, w, kv, compute)
+	return minSpecs(in, s, w, kv, oneDeviceCompute(in.Arch, s))
 }
 
 func minSpecs(in Input, s Settings, w *model.Weights, kv estimate.KV, compute int64) MinSpec {

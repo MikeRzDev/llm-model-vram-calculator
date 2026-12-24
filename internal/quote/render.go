@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 	"text/tabwriter"
+	"unicode"
 )
 
 var mdLink = regexp.MustCompile(`\[([^\]]+)\]\((https?://[^)\s]+)\)`)
@@ -53,8 +54,20 @@ func Money(v float64, currency string) string {
 	return s
 }
 
-// Write renders the quote as plain text.
+// Write renders the quote as plain text. Names, notes and titles come from
+// web pages and the model, so control characters are left out.
 func (q *Quote) Write(w io.Writer) {
+	var b strings.Builder
+	q.write(&b)
+	io.WriteString(w, strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) && r != '\n' {
+			return -1
+		}
+		return r
+	}, b.String()))
+}
+
+func (q *Quote) write(w io.Writer) {
 	fmt.Fprintf(w, "Quote for %s", q.Country)
 	if q.Currency != "" {
 		fmt.Fprintf(w, " (%s)", q.Currency)

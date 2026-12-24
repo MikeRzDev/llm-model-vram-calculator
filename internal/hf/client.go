@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -38,7 +40,8 @@ func NewClient(token string) *Client {
 }
 
 // ErrAuth is returned for 401/403 responses (gated or private repos).
-var ErrAuth = errors.New("access denied: the repo is gated or private; accept its license on huggingface.co and set HF_TOKEN")
+// Hugging Face gives the same answer for a repo that does not exist.
+var ErrAuth = errors.New("access denied: the repo does not exist (check the spelling), or it is gated or private (accept its license on huggingface.co and set HF_TOKEN)")
 
 // ErrNotFound is returned for 404 responses.
 var ErrNotFound = errors.New("not found on Hugging Face")
@@ -58,37 +61,107 @@ func (c *Client) newRequest(ctx context.Context, rawURL string) (*http.Request, 
 func (c *Client) do(req *http.Request) (*http.Response, error) {
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return nil, err
+		var dns *net.DNSError
+		if errors.As(err, &dns) && dns.IsNotFound {
+			return nil, err // offline, or no such host: it will not appear in a second
+		}
+		return nil, &passing{err: err}
 	}
-	switch {
-	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+	switch code := resp.StatusCode; {
+	case code == http.StatusUnauthorized || code == http.StatusForbidden:
 		resp.Body.Close()
 		return nil, ErrAuth
-	case resp.StatusCode == http.StatusNotFound:
+	case code == http.StatusNotFound:
 		resp.Body.Close()
 		return nil, fmt.Errorf("%w: %s", ErrNotFound, req.URL.Path)
-	case resp.StatusCode >= 400:
+	case code >= 400:
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		resp.Body.Close()
-		return nil, fmt.Errorf("GET %s: HTTP %d: %s", req.URL.Path, resp.StatusCode, strings.TrimSpace(string(body)))
+		err := fmt.Errorf("GET %s: HTTP %d: %s", req.URL.Path, code, strings.TrimSpace(string(body)))
+		if code != http.StatusTooManyRequests && code < 500 {
+			return nil, err
+		}
+		wait, _ := strconv.Atoi(resp.Header.Get("Retry-After"))
+		if wait > maxRetryAfter {
+			return nil, fmt.Errorf("%w (Hugging Face asks to wait %d seconds)", err, wait)
+		}
+		return nil, &passing{err: err, wait: time.Duration(wait) * time.Second}
 	}
 	return resp, nil
 }
 
-func (c *Client) getJSON(ctx context.Context, rawURL string, v any) (http.Header, error) {
-	req, err := c.newRequest(ctx, rawURL)
+// passing is a failure that may be gone on the next try: a dropped
+// connection, a 429 or a 5xx.
+type passing struct {
+	err  error
+	wait time.Duration // what the server asked for
+}
+
+func (p *passing) Error() string { return p.err.Error() }
+func (p *passing) Unwrap() error { return p.err }
+
+const (
+	maxTries      = 3
+	maxRetryAfter = 10 // seconds; a longer wait is reported instead
+)
+
+// retryDelay is the pause before the second try; it triples for the third.
+var retryDelay = 500 * time.Millisecond
+
+// get requests rawURL and hands the response to read, again when either
+// fails in passing. rng is a Range header, "" for the whole file.
+func (c *Client) get(ctx context.Context, rawURL, rng string, read func(*http.Response) error) error {
+	for try, delay := 1, retryDelay; ; try, delay = try+1, delay*3 {
+		req, err := c.newRequest(ctx, rawURL)
+		if err != nil {
+			return err
+		}
+		if rng != "" {
+			req.Header.Set("Range", rng)
+		}
+		resp, err := c.do(req)
+		if err == nil {
+			err = read(resp)
+			resp.Body.Close()
+		}
+		var p *passing
+		if err == nil || !errors.As(err, &p) || try == maxTries || ctx.Err() != nil {
+			return err
+		}
+		select {
+		case <-time.After(max(delay, p.wait)):
+		case <-ctx.Done():
+			return err
+		}
+	}
+}
+
+// readBody reads up to n bytes; a connection that breaks on the way is worth
+// another try.
+func readBody(resp *http.Response, n int64) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(resp.Body, n))
 	if err != nil {
-		return nil, err
+		return nil, &passing{err: fmt.Errorf("the connection broke: %w", err)}
 	}
-	resp, err := c.do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if err := json.NewDecoder(resp.Body).Decode(v); err != nil {
-		return nil, fmt.Errorf("decode %s: %w", req.URL.Path, err)
-	}
-	return resp.Header, nil
+	return b, nil
+}
+
+// maxJSON bounds an API reply (a page of a file listing is about 200 KB).
+const maxJSON = 64 << 20
+
+func (c *Client) getJSON(ctx context.Context, rawURL string, v any) (hdr http.Header, err error) {
+	err = c.get(ctx, rawURL, "", func(resp *http.Response) error {
+		b, err := readBody(resp, maxJSON)
+		if err != nil {
+			return err
+		}
+		if err := json.Unmarshal(b, v); err != nil {
+			return fmt.Errorf("decode %s: %w", rawURL, err)
+		}
+		hdr = resp.Header
+		return nil
+	})
+	return hdr, err
 }
 
 // ModelInfo is the subset of /api/models/{repo} that we use.
@@ -187,6 +260,9 @@ func (c *Client) ListFiles(ctx context.Context, repo, rev string) ([]File, error
 			if strings.HasPrefix(next, "/") {
 				next = c.Endpoint + next
 			}
+			if !strings.HasPrefix(next, c.Endpoint+"/") { // it would be sent the token
+				return nil, fmt.Errorf("the file listing continues on another site (%s)", next)
+			}
 		}
 	}
 	return out, nil
@@ -206,16 +282,11 @@ func (c *Client) ResolveURL(repo, rev, path string) string {
 
 // GetFile downloads a whole (small) file, capped at maxBytes.
 func (c *Client) GetFile(ctx context.Context, repo, rev, path string, maxBytes int64) ([]byte, error) {
-	req, err := c.newRequest(ctx, c.ResolveURL(repo, rev, path))
-	if err != nil {
-		return nil, err
-	}
-	resp, err := c.do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	b, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	var b []byte
+	err := c.get(ctx, c.ResolveURL(repo, rev, path), "", func(resp *http.Response) (err error) {
+		b, err = readBody(resp, maxBytes+1)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -227,27 +298,20 @@ func (c *Client) GetFile(ctx context.Context, repo, rev, path string, maxBytes i
 
 // fetchRange reads bytes [off, off+n) of a remote file.
 func (c *Client) fetchRange(ctx context.Context, rawURL string, off, n int64) ([]byte, error) {
-	req, err := c.newRequest(ctx, rawURL)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", off, off+n-1))
-	resp, err := c.do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusOK {
-		// Server ignored the range: read only what we need from the start.
-		if _, err := io.CopyN(io.Discard, resp.Body, off); err != nil {
-			return nil, err
+	var b []byte
+	err := c.get(ctx, rawURL, fmt.Sprintf("bytes=%d-%d", off, off+n-1), func(resp *http.Response) (err error) {
+		switch resp.StatusCode {
+		case http.StatusPartialContent:
+		case http.StatusOK:
+			// Server ignored the range: read only what we need from the start.
+			if _, err := io.CopyN(io.Discard, resp.Body, off); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("range GET %s: HTTP %d", rawURL, resp.StatusCode)
 		}
-	} else if resp.StatusCode != http.StatusPartialContent {
-		return nil, fmt.Errorf("range GET %s: HTTP %d", req.URL.Path, resp.StatusCode)
-	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, n))
-	if err != nil {
-		return nil, err
-	}
-	return b, nil
+		b, err = readBody(resp, n)
+		return err
+	})
+	return b, err
 }

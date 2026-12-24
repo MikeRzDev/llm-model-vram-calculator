@@ -4,7 +4,9 @@ package tui
 import (
 	"context"
 	"fmt"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/charmbracelet/bubbles/spinner"
@@ -27,6 +29,9 @@ type Config struct {
 	Settings calc.Settings
 	Quant    string
 	Rev      string
+	// Extras to start with, as --mmproj, --draft and --lookup pick them.
+	MMProj, Draft bool
+	Lookup        string
 	// Machine quotes with the user's own model.
 	Quote        quote.Settings
 	QuoteTimeout time.Duration
@@ -109,6 +114,7 @@ type appModel struct {
 	showQuote   bool
 	quoting     bool
 	quoteCancel context.CancelFunc
+	quoteEnded  chan struct{} // closed when the running quote has returned
 	quoteRes    *quote.Quote
 	quoteErr    string
 	quoteFor    string // what is being quoted
@@ -181,8 +187,30 @@ func Run(cfg Config) error {
 			}
 		}
 	}
-	_, err := tea.NewProgram(m, tea.WithAltScreen()).Run()
+	p := tea.NewProgram(m, tea.WithAltScreen())
+	// A closed terminal ends the program the ordinary way too (Bubble Tea
+	// sees to the other signals), so that a running agent is not left behind.
+	hup, stop := signal.NotifyContext(context.Background(), syscall.SIGHUP)
+	defer stop()
+	go func() { <-hup.Done(); p.Quit() }()
+	final, err := p.Run()
+	if fm, ok := final.(appModel); ok {
+		fm.endQuote()
+	}
 	return err
+}
+
+// endQuote stops a quote still running when the program quits, and gives its
+// agent a moment to be gone.
+func (m appModel) endQuote() {
+	if !m.quoting || m.quoteCancel == nil {
+		return
+	}
+	m.quoteCancel()
+	select {
+	case <-m.quoteEnded:
+	case <-time.After(3 * time.Second):
+	}
 }
 
 func (m appModel) Init() tea.Cmd {
@@ -201,13 +229,20 @@ func (m appModel) Init() tea.Cmd {
 
 type submitMsg struct{}
 
+// loadMsg is what an open or load in the background reports, with the
+// channel that tells whose report it is.
+type loadMsg struct {
+	msg tea.Msg
+	ch  chan tea.Msg
+}
+
 func listen(ch chan tea.Msg) tea.Cmd {
 	return func() tea.Msg {
 		msg, ok := <-ch
 		if !ok {
 			return nil
 		}
-		return msg
+		return loadMsg{msg, ch}
 	}
 }
 
@@ -331,6 +366,11 @@ func (m appModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		var cmd tea.Cmd
 		m.spin, cmd = m.spin.Update(msg)
 		return m, cmd
+	case loadMsg:
+		if msg.ch != m.ch {
+			return m, listen(msg.ch) // cancelled: let it finish unheard
+		}
+		return m.Update(msg.msg)
 	case progressMsg:
 		m.progress = msg
 		return m, listen(m.ch)
@@ -343,6 +383,7 @@ func (m appModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.repo = msg.repo
 		m.variant, m.mmproj, m.draft, m.lookup, m.focus = 0, 0, 0, 0, 0
 		m.result = nil
+		m.pickExtras()
 		idx := 0
 		if m.cfg.Quant != "" {
 			if v, err := m.repo.FindVariant(m.cfg.Quant); err == nil {
@@ -445,6 +486,22 @@ func (m appModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// pickExtras selects the add-on files asked for on the command line: the
+// largest projector, the smallest draft model, the lookup table by name.
+func (m *appModel) pickExtras() {
+	if m.cfg.MMProj {
+		m.mmproj = len(m.repo.ExtrasOf(source.ExtraMMProj)) // 0 when there is none
+	}
+	if m.cfg.Draft {
+		m.draft = min(1, len(m.repo.ExtrasOf(source.ExtraDraft)))
+	}
+	for i, e := range m.repo.ExtrasOf(source.ExtraLookup) {
+		if m.cfg.Lookup != "" && m.lookup == 0 && strings.Contains(strings.ToUpper(e.Name), strings.ToUpper(m.cfg.Lookup)) {
+			m.lookup = i + 1
+		}
+	}
+}
+
 func indexOf(vs []*source.Variant, v *source.Variant) int {
 	for i, x := range vs {
 		if x == v {
@@ -489,6 +546,7 @@ func (m appModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			if m.cancel != nil {
 				m.cancel()
 			}
+			m.ch = nil
 			if m.result != nil && m.repo != nil {
 				m.screen = screenResults
 			} else {
@@ -695,6 +753,8 @@ func (m *appModel) startQuote() tea.Cmd {
 	prog := make(chan quoteUpdate, 256)
 	m.quoteProg, m.quoteStage, m.quoteStatus = prog, "", ""
 	m.quoteStart, m.quoteLog, m.quoteCount = time.Now(), nil, map[string]int{}
+	ended := make(chan struct{})
+	m.quoteEnded = ended
 	r := *m.result
 	m.quoteFor = m.quoteTitle()
 	send := func(u quoteUpdate) {
@@ -710,6 +770,7 @@ func (m *appModel) startQuote() tea.Cmd {
 	return tea.Batch(listenStage(prog), func() tea.Msg {
 		defer cancel()
 		defer close(prog)
+		defer close(ended)
 		q, err := quote.Run(ctx, be, req)
 		if ctx.Err() == context.Canceled {
 			err = nil // the user went back; drop silently

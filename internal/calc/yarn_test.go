@@ -12,7 +12,7 @@ import (
 
 func TestYaRNCeilingAndCommand(t *testing.T) {
 	// Qwen3-30B-A3B: trained for 40,960 tokens, 131,072 with YaRN 4x over 32,768.
-	a := &model.Arch{MaxContext: 40960, YaRN: &model.YaRN{Factor: 4, OrigContext: 32768}}
+	a := &model.Arch{MaxContext: 40960, RopeTheta: 1000000, YaRN: &model.YaRN{Factor: 4, OrigContext: 32768}}
 	if got := ContextCeiling(a); got != 131072 {
 		t.Errorf("ContextCeiling = %d, want 131072", got)
 	}
@@ -26,6 +26,8 @@ func TestYaRNCeilingAndCommand(t *testing.T) {
 
 	gguf := Input{Repo: &source.Repo{Ref: hf.Ref{Repo: "unsloth/Qwen3-30B-A3B-GGUF"}}, Variant: &source.Variant{Name: "Q4_K_M", Format: source.FormatGGUF}, Arch: a}
 	st := Input{Repo: &source.Repo{Ref: hf.Ref{Repo: "Qwen/Qwen3-30B-A3B"}}, Variant: &source.Variant{Format: source.FormatSafetensors}, Arch: a}
+	// vLLM 0.35 has no --rope-scaling; its docs/features/context_extension.md
+	// gives this form, base frequency included.
 	for _, tc := range []struct {
 		in        Input
 		ctx       int
@@ -36,7 +38,7 @@ func TestYaRNCeilingAndCommand(t *testing.T) {
 		{gguf, 65536, "-c 65536 -np 1 --rope-scaling yarn --rope-scale 2 --yarn-orig-ctx 32768", ""}, // the factor cut to what it needs
 		{gguf, 131072, "--rope-scaling yarn --rope-scale 4 --yarn-orig-ctx 32768", ""},
 		{gguf, 262144, "", "--rope-scaling"}, // past what the card documents
-		{st, 131072, `--max-model-len 131072 --rope-scaling '{"rope_type":"yarn","factor":4,"original_max_position_embeddings":32768}'`, ""},
+		{st, 131072, `--max-model-len 131072 --hf-overrides '{"rope_parameters":{"rope_type":"yarn","factor":4,"original_max_position_embeddings":32768,"rope_theta":1000000}}'`, "--rope-scaling"},
 	} {
 		s := Settings{Context: tc.ctx, Parallel: 1, KVType: estimate.KVType{Name: "f16"}}
 		s.HW.VRAM, s.HW.GPUs = 80*G, 1

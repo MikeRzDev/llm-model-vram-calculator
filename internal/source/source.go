@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode"
 
 	"vramcalc/internal/gguf"
 	"vramcalc/internal/hf"
@@ -115,10 +116,12 @@ func Open(ctx context.Context, c *hf.Client, ref hf.Ref, prog Progress) (*Repo, 
 	for _, f := range files {
 		if f.Path == "config.json" {
 			prog("Reading config.json", 2, 3)
-			if b, err := c.GetFile(ctx, ref.Repo, ref.Revision, f.Path, 8<<20); err == nil {
-				if a, err := model.ArchFromConfig(b); err == nil {
-					r.Arch = a
-				}
+			b, err := c.GetFile(ctx, ref.Repo, ref.Revision, f.Path, 8<<20)
+			if err != nil {
+				return nil, fmt.Errorf("%s: config.json: %w", ref.Repo, err) // without it the KV cache would be left out
+			}
+			if a, err := model.ArchFromConfig(b); err == nil {
+				r.Arch = a
 			}
 			break
 		}
@@ -186,6 +189,9 @@ func (r *Repo) group() {
 		r.Extras = append(r.Extras, Extra{Kind: ExtraDraft, Name: strings.TrimSuffix(path.Base(f.Path), ".gguf"), Path: f.Path, Bytes: f.Bytes()})
 	}
 	for _, f := range r.Files {
+		if strings.ContainsFunc(f.Path, unicode.IsControl) {
+			continue // no real file: names are printed, and this one could steer the terminal
+		}
 		base := path.Base(f.Path)
 		lower := strings.ToLower(base)
 		dir := path.Dir(f.Path)
@@ -350,12 +356,15 @@ func (r *Repo) ExtrasOf(k ExtraKind) []Extra {
 func (r *Repo) FindVariant(q string) (*Variant, error) {
 	q = strings.ToLower(strings.TrimSpace(q))
 	var subs []*Variant
-	for _, v := range r.Variants {
-		n := strings.ToLower(v.Name)
-		if n == q || strings.TrimPrefix(n, "ud-") == q {
-			return v, nil
+	for _, prefix := range []string{"", "ud-"} { // the exact name first
+		for _, v := range r.Variants {
+			if strings.ToLower(v.Name) == prefix+q {
+				return v, nil
+			}
 		}
-		if strings.Contains(n, q) {
+	}
+	for _, v := range r.Variants {
+		if strings.Contains(strings.ToLower(v.Name), q) {
 			subs = append(subs, v)
 		}
 	}
@@ -433,6 +442,20 @@ func (r *Repo) Load(ctx context.Context, v *Variant, prog Progress) error {
 		v.loaded = true
 		return nil
 	}
+}
+
+// LoadAll loads several variants, a few at a time: a repo can have some
+// thirty quants, each with a header of several MiB.
+func (r *Repo) LoadAll(ctx context.Context, vs []*Variant, prog Progress) error {
+	if prog == nil {
+		prog = noop
+	}
+	ctx, cancel := context.WithCancel(ctx) // the first failure stops the others
+	defer cancel()
+	_, err := parallel(ctx, len(vs), 4, func(i int) (struct{}, error) {
+		return struct{}{}, r.Load(ctx, vs[i], nil)
+	}, func(done int) { prog("Reading headers", done, len(vs)) })
+	return err
 }
 
 type result[T any] struct {

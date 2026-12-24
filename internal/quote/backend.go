@@ -17,6 +17,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"vramcalc/internal/browse"
 )
@@ -91,11 +93,11 @@ func (c LLM) Resolve() (LLM, error) {
 
 // keyEnvs lists the env vars checked for an API key, in order. The vendor
 // variables (OPENAI_API_KEY, ANTHROPIC_API_KEY) are only sent to the vendor's
-// own host, never to an arbitrary pasted endpoint.
+// own host over https, never to an arbitrary pasted endpoint.
 func (c LLM) keyEnvs() []string {
 	envs := []string{"VRAMCALC_LLM_KEY"}
 	host := ""
-	if u, err := url.Parse(c.URL); err == nil {
+	if u, err := url.Parse(c.URL); err == nil && u.Scheme == "https" {
 		host = u.Hostname()
 	}
 	switch {
@@ -120,7 +122,7 @@ func New(c LLM) (Backend, error) {
 		if err != nil || u.Scheme == "" || u.Host == "" {
 			return nil, fmt.Errorf("invalid --llm-url %q", c.URL)
 		}
-		h := &httpBackend{cfg: c, client: &http.Client{}}
+		h := &httpBackend{cfg: c, client: &http.Client{CheckRedirect: keepKeyHome}}
 		h.chatURL, h.modelsURL = endpoints(c.Provider, u)
 		return h, nil
 	case "claude", "codex", "grok":
@@ -161,6 +163,19 @@ type httpBackend struct {
 	client    *http.Client
 	chatURL   string
 	modelsURL string
+}
+
+// keepKeyHome drops the API key when an endpoint redirects to another host.
+// (net/http does so for Authorization, but not for x-api-key.)
+func keepKeyHome(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if req.URL.Host != via[0].URL.Host || req.URL.Scheme != via[0].URL.Scheme {
+		req.Header.Del("x-api-key")
+		req.Header.Del("Authorization")
+	}
+	return nil
 }
 
 func (h *httpBackend) Name() string {
@@ -312,11 +327,16 @@ func (h *httpBackend) FollowUp(ctx context.Context, system string, turns []strin
 		msgs = append(msgs, msg{role, t})
 	}
 	model := h.model(ctx)
-	var body any
-	if h.cfg.Provider == "anthropic" {
-		body = map[string]any{"model": model, "max_tokens": 16000, "system": system, "messages": msgs}
-	} else {
-		body = map[string]any{"model": model, "max_tokens": 8192, "messages": msgs}
+	body := map[string]any{"model": model, "messages": msgs}
+	switch u, _ := url.Parse(h.chatURL); {
+	case h.cfg.Provider == "anthropic":
+		body["max_tokens"], body["system"] = 16000, system
+	case u != nil && u.Hostname() == "api.openai.com":
+		// OpenAI deprecated max_tokens, and its reasoning models refuse it;
+		// other servers may know only the old name.
+		body["max_completion_tokens"] = 16000
+	default:
+		body["max_tokens"] = 8192
 	}
 	buf, _ := json.Marshal(body)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.chatURL, bytes.NewReader(buf))
@@ -353,6 +373,9 @@ func (h *httpBackend) FollowUp(ctx context.Context, system string, turns []strin
 		if r.StopReason == "refusal" {
 			return "", errors.New("the model declined the request")
 		}
+		if r.StopReason == "max_tokens" {
+			return "", errCut
+		}
 		var b strings.Builder
 		for _, c := range r.Content {
 			if c.Type == "text" {
@@ -363,7 +386,8 @@ func (h *httpBackend) FollowUp(ctx context.Context, system string, turns []strin
 	}
 	var r struct {
 		Choices []struct {
-			Message struct {
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
 				Content string `json:"content"`
 			} `json:"message"`
 		} `json:"choices"`
@@ -371,15 +395,35 @@ func (h *httpBackend) FollowUp(ctx context.Context, system string, turns []strin
 	if err := json.Unmarshal(raw, &r); err != nil || len(r.Choices) == 0 {
 		return "", fmt.Errorf("unexpected reply from %s: %s", h.chatURL, snippet(raw))
 	}
+	if r.Choices[0].FinishReason == "length" {
+		return "", errCut
+	}
 	return r.Choices[0].Message.Content, nil
 }
+
+// errCut is a reply that ran out of tokens before its end.
+var errCut = errors.New("the model's reply was cut at the token limit, before the quote was complete: use a model that reasons less, or give a local server a larger context")
 
 func snippet(b []byte) string {
 	s := strings.TrimSpace(string(b))
 	if len(s) > 300 {
-		s = s[:300] + "…"
+		s = cut(s, 300) + "…"
 	}
 	return s
+}
+
+// cut returns at most n bytes of s, without splitting a character.
+func cut(s string, n int) string {
+	for n > 0 && n < len(s) && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:min(n, len(s))]
+}
+
+// oneLine is text from a page or a model as one printable line: control
+// characters (terminal escapes among them) and line breaks become spaces.
+func oneLine(s string) string {
+	return strings.Join(strings.FieldsFunc(s, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }), " ")
 }
 
 // CompleteWithBrowser lets the endpoint's model drive the Camoufox browser:
@@ -573,6 +617,7 @@ func (c *cliBackend) run(ctx context.Context, system, prompt, journal string) (s
 		stdin = ""
 	}
 	cmd := exec.CommandContext(ctx, c.bin, args...)
+	killTree(cmd)
 	cmd.Dir = dir
 	cmd.Stdin = strings.NewReader(stdin)
 	if len(env) > 0 {

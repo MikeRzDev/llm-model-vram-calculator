@@ -90,6 +90,7 @@ func CLIModels(ctx context.Context, provider string) ([]Model, error) {
 // runCLI runs bin in dir and returns its stdout.
 func runCLI(ctx context.Context, bin, dir, stdin string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, bin, args...)
+	killTree(cmd)
 	cmd.Dir = dir
 	cmd.Stdin = strings.NewReader(stdin)
 	var stdout, stderr bytes.Buffer

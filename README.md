@@ -114,7 +114,7 @@ The plain report for one quant on a 24 GiB card with 64 GiB of RAM. `--discrete`
 
 ```text
 Model:    unsloth/Qwen3-30B-A3B-GGUF  [Q4_K_M, gguf]
-Arch:     qwen3moe · 48 layers · hidden 2048 · 32 heads / 4 KV × 128 · MoE 128 experts (8 active) · max ctx 40K
+Arch:     qwen3moe · 48 layers · hidden 2048 · 32 heads / 4 KV × 128 · MoE 128 experts (8 active) · max ctx 40K (128K with YaRN 4×)
 Settings: context 32K × 1 seq, KV cache f16
 Hardware: 1 GPU with 24.0 GiB VRAM, 64.0 GiB RAM
 
@@ -223,7 +223,7 @@ With the browser off (`--live-prices=false`), the agents fall back to their own 
 ```
 
 - `--llm-url` accepts a server root (`http://localhost:11434`), a `/v1` base, or the full chat endpoint. If you give no `--llm-model`, the first model from `/v1/models` is used.
-- **No API keys asked:** vramcalc never asks for a key, takes none on the command line and saves none. `claude`, `codex` and `grok` use their own sign-in. There is no flag, prompt or saved setting for a key. An endpoint that needs one finds it in your environment: `$VRAMCALC_LLM_KEY`. `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` and `XAI_API_KEY` are only sent to their vendor's own host, never to a pasted endpoint.
+- **No API keys asked:** vramcalc never asks for a key, takes none on the command line and saves none. `claude`, `codex` and `grok` use their own sign-in. There is no flag, prompt or saved setting for a key. An endpoint that needs one finds it in your environment: `$VRAMCALC_LLM_KEY`. `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` and `XAI_API_KEY` are only sent to their vendor's own host, over https, never to a pasted endpoint.
 - **Country:** `--quote` takes a country name or its ISO code (`--quote MX`, `--quote Mexico`); `--countries` lists all of them with their currencies. In the TUI, `p` opens a country list you filter by typing, starting on the country your system is set to.
 - **Models and effort for `claude` and `codex`:** vramcalc asks the CLI itself which models your account offers and which reasoning efforts each one takes, so there is nothing to guess. `--llm-models` prints the list, and the setup screen fills its **Model** and **Effort** rows with it as soon as you select the backend. It sends no prompt and spends no tokens: Claude Code answers its SDK handshake (in `--safe-mode`, so your hooks and plugins do not run), and Codex prints its catalog with `codex debug models`. Leave either one out to use the CLI's own default. An effort the chosen model does not take is refused before the quote starts. `grok` cannot list its models, so you type the id.
 - **Setup screen:** `vramcalc --setup`, or `s` in the TUI, edits all of this. Every change saves immediately. With nothing saved it starts on an agent you already have installed (`claude`, `codex` or `grok`), so there is nothing to paste. **Test connection** lists the endpoint's models (or runs the CLI's `--version`), so it spends no tokens, and you can then pick a model with ←/→.
@@ -256,7 +256,7 @@ The tools are the same for all of them:
 Two things are not left to the model:
 
 - **Prices come from the pages.** Every page the browser opens is recorded. A part is priced from the record of the page the model names for it, never from the number the model writes; a part without such a page keeps the model's estimate and is marked `≈`. Text on a web page therefore cannot talk a price up or down.
-- **Only public web pages.** Content read on the web must not be able to send the browser to this machine's or your network's own services, so anything that is not a public address is refused: `localhost`, private and link-local ranges (`10.x`, `192.168.x.x`, the `169.254.169.254` metadata address), `file:` and other schemes. The check is on the address a name resolves to, not on its spelling, so `127.1`, `localhost.` and a public name that points inside are refused too. It is made twice: before the browser is asked, and by the browser on every request it makes, which also stops a public page that redirects inside. What it cannot rule out is a name that changes what it resolves to between the check and the connection (DNS rebinding). One quote gets at most 80 browser calls.
+- **Only public web pages.** Content read on the web must not be able to send the browser to this machine's or your network's own services, so anything that is not a public address is refused: `localhost`, private and link-local ranges (`10.x`, `192.168.x.x`, the `169.254.169.254` metadata address), `file:` and other schemes. The check is on the address a name resolves to, not on its spelling, so `127.1`, `localhost.` and a public name that points inside are refused too. It is made three times: before the browser is asked, by the browser on the requests a page makes, and on the address the page ends up at. A public page that redirects inside is therefore not read: the model gets an error and nothing of the page. The redirected request itself does go out, because the browser only shows the first address of a redirect to the check. A name that changes what it resolves to between the check and the connection (DNS rebinding) cannot be ruled out either. One quote gets at most 80 browser calls.
 
 `--live-prices=false` (or **Browser: off** in the setup screen) goes back to the model's own means: `claude`, `codex` and `grok` use their own web search, and an endpoint its knowledge.
 
@@ -296,7 +296,7 @@ Checked against llama.cpp b12803 (November 2026) by loading models and reading i
 - **Total memory**: on Apple Silicon the predicted total was within 4% of the resident memory. On an RTX 3090 the predicted VRAM was 2 to 11% above `nvidia-smi`, mostly the per-GPU overhead default. CPU-only RAM was within 7%.
 - **`-ngl`** counts the output head as a layer and offloads it first; the planner and the suggested command follow that.
 - **Engram / per-layer lookup tables** over 4 GiB are read from disk on demand by llama.cpp and are not counted as RAM. Smaller ones are resident by default; `-lzm on` makes llama.cpp read those on demand too, and the tool says so when that is what makes a model fit.
-- **MTP layers stored in a GGUF** are not loaded by llama.cpp unless asked, and are not counted. A separate draft model is counted with its own KV cache.
+- **MTP layers stored in a GGUF** are not loaded by llama.cpp unless asked, and are not counted; the same goes for a `--what-if` quant, which is sized as a GGUF. A separate draft model is counted with its own KV cache.
 - **Not modelled:** a LoRA adapter, the extra compute buffer llama.cpp reserved on the second card when Gemma 4 was split over two GPUs (about 1.8 GiB), llama-server's prompt cache and context checkpoints, and running without flash attention.
 
 ## Code layout

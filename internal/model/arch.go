@@ -2,7 +2,9 @@ package model
 
 import (
 	"encoding/json"
+	"math"
 	"strings"
+	"unicode"
 
 	"vramcalc/internal/gguf"
 )
@@ -40,11 +42,14 @@ type Arch struct {
 	MaxContext int         `json:"max_context"`
 	// YaRN is the context extension the model card documents beyond
 	// MaxContext (nil when it documents none).
-	YaRN           *YaRN `json:"yarn,omitempty"`
-	Vocab          int   `json:"vocab"`
-	Experts        int   `json:"experts,omitempty"`
-	ExpertsUsed    int   `json:"experts_used,omitempty"`
-	SharedKVLayers int   `json:"shared_kv_layers,omitempty"` // trailing layers reusing earlier KV (Gemma 3n)
+	YaRN *YaRN `json:"yarn,omitempty"`
+	// RopeTheta is the RoPE base frequency of a config.json, which the YaRN
+	// settings for vLLM have to repeat.
+	RopeTheta      float64 `json:"rope_theta,omitempty"`
+	Vocab          int     `json:"vocab"`
+	Experts        int     `json:"experts,omitempty"`
+	ExpertsUsed    int     `json:"experts_used,omitempty"`
+	SharedKVLayers int     `json:"shared_kv_layers,omitempty"` // trailing layers reusing earlier KV (Gemma 3n)
 
 	// Sizes that drive the compute buffer.
 	FFN          int `json:"ffn,omitempty"`            // feed-forward width (the largest layer's)
@@ -79,6 +84,28 @@ type Arch struct {
 	Notes      []string `json:"notes,omitempty"`
 }
 
+// maxLayers is the most blocks a file is believed to have (llama.cpp stops
+// at 512). Per-layer tables are sized from this number.
+const maxLayers = 4096
+
+// layerCount is n, or 0 (unknown) when no model has that many layers.
+func layerCount(n int) int {
+	if n < 0 || n > maxLayers {
+		return 0
+	}
+	return n
+}
+
+// printable drops control characters from a name that is shown.
+func printable(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, s)
+}
+
 // cfg is a loosely typed JSON object with lookup helpers.
 type cfg map[string]any
 
@@ -99,6 +126,9 @@ func (c cfg) num(keys ...string) (float64, bool) {
 
 func (c cfg) int(keys ...string) int {
 	v, _ := c.num(keys...)
+	if math.Abs(v) > 1<<53 {
+		return 0 // not a count; converting it would give a different number per platform
+	}
 	return int(v)
 }
 
@@ -172,8 +202,8 @@ func ArchFromConfig(raw []byte) (*Arch, error) {
 			break
 		}
 	}
-	a := &Arch{ModelType: c.str("model_type")}
-	a.Layers = c.int("num_hidden_layers", "n_layer", "num_layers", "n_layers")
+	a := &Arch{ModelType: printable(c.str("model_type"))}
+	a.Layers = layerCount(c.int("num_hidden_layers", "n_layer", "num_layers", "n_layers"))
 	a.Hidden = c.int("hidden_size", "n_embd", "d_model", "dim", "model_dim")
 	a.Heads = c.int("num_attention_heads", "n_head", "n_heads", "num_heads")
 	a.KVHeads = c.int("num_key_value_heads", "num_kv_heads", "n_kv_heads", "multi_query_group_num", "n_head_kv")
@@ -225,6 +255,11 @@ func ArchFromConfig(raw []byte) (*Arch, error) {
 	if a.MaxContext == 0 {
 		if rs := c.obj("rope_scaling"); rs != nil {
 			a.MaxContext = rs.int("original_max_position_embeddings")
+		}
+	}
+	for _, o := range []cfg{c, c.obj("rope_parameters"), c.obj("rope_scaling")} {
+		if v, ok := o.num("rope_theta"); ok && a.RopeTheta == 0 {
+			a.RopeTheta = v
 		}
 	}
 	if v := c.int("vocab_size", "padded_vocab_size"); v > 0 {
@@ -510,8 +545,8 @@ func ArchFromGGUF(f *gguf.File) *Arch {
 	arch := f.String("general.architecture")
 	k := func(s string) string { return arch + "." + s }
 	geti := func(s string) int { v, _ := f.Int(k(s)); return int(v) }
-	a := &Arch{ModelType: arch}
-	a.Layers = geti("block_count")
+	a := &Arch{ModelType: printable(arch)}
+	a.Layers = layerCount(geti("block_count"))
 	a.Hidden = geti("embedding_length")
 	a.Heads = geti("attention.head_count")
 	if hs := f.Ints(k("attention.head_count")); len(hs) > 1 {

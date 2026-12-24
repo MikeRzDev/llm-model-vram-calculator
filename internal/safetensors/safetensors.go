@@ -28,6 +28,25 @@ func (t Tensor) Params() int64 {
 	return n
 }
 
+// maxElements bounds one tensor, far above any real one, so that element
+// counts cannot overflow.
+const maxElements = 1 << 56
+
+// check refuses a shape or data range that no tensor can have.
+func check(shape []int64, offsets [2]int64) error {
+	n := int64(1)
+	for _, d := range shape {
+		if d < 0 || d > maxElements || d > 0 && n > maxElements/d {
+			return fmt.Errorf("implausible shape %v", shape)
+		}
+		n *= d
+	}
+	if offsets[0] < 0 || offsets[1] < offsets[0] {
+		return fmt.Errorf("invalid data_offsets %v", offsets)
+	}
+	return nil
+}
+
 // ReadHeader reads and parses the header of a safetensors file.
 func ReadHeader(r io.ReaderAt) ([]Tensor, map[string]string, error) {
 	var lenBuf [8]byte
@@ -39,7 +58,10 @@ func ReadHeader(r io.ReaderAt) ([]Tensor, map[string]string, error) {
 		return nil, nil, fmt.Errorf("implausible safetensors header length %d", n)
 	}
 	buf := make([]byte, n)
-	if _, err := r.ReadAt(buf, 8); err != nil && err != io.EOF {
+	if got, err := r.ReadAt(buf, 8); got < len(buf) {
+		if err == io.EOF {
+			return nil, nil, fmt.Errorf("the file ends inside its header: %w", io.ErrUnexpectedEOF)
+		}
 		return nil, nil, fmt.Errorf("read header: %w", err)
 	}
 	return ParseHeader(buf)
@@ -64,6 +86,9 @@ func ParseHeader(b []byte) ([]Tensor, map[string]string, error) {
 			Offsets [2]int64 `json:"data_offsets"`
 		}
 		if err := json.Unmarshal(v, &t); err != nil {
+			return nil, nil, fmt.Errorf("tensor %s: %w", name, err)
+		}
+		if err := check(t.Shape, t.Offsets); err != nil {
 			return nil, nil, fmt.Errorf("tensor %s: %w", name, err)
 		}
 		tensors = append(tensors, Tensor{

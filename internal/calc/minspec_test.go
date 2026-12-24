@@ -1,6 +1,7 @@
 package calc
 
 import (
+	"reflect"
 	"testing"
 
 	"vramcalc/internal/estimate"
@@ -149,5 +150,35 @@ func TestCardsUseReportedMemory(t *testing.T) {
 	}
 	if a6000 != 1 || l40s == 1 {
 		t.Errorf("45.5 GiB on GPU: %d L40S, %d RTX A6000 (want 2+ and 1)", l40s, a6000)
+	}
+}
+
+// The minimum hardware and the reference machines describe the model, not
+// the machine in the settings: a second local GPU must not change them (its
+// larger multi-GPU compute buffer used to leak into both).
+func TestMinSpecsIgnoreLocalMachine(t *testing.T) {
+	in := Input{
+		Repo:    &source.Repo{},
+		Variant: &source.Variant{Name: "Q4", Format: source.FormatGGUF, Weights: withParams(synth(32, G/4, G/4, G/2, G/2))},
+		Arch: &model.Arch{ModelType: "llama", Layers: 32, Hidden: 4096, Heads: 32, KVHeads: 8, HeadDimK: 128, HeadDimV: 128,
+			FFN: 14336, Vocab: 128000, MaxContext: 131072, Experts: 8, ExpertsUsed: 2},
+	}
+	run := func(h hw.Hardware) Result { return Run(in, Settings{Context: 32768, HW: h}) }
+	want := run(hw.Hardware{RAM: 64 * G})
+	for _, h := range []hw.Hardware{
+		{VRAM: 24 * G, GPUs: 1, RAM: 64 * G},
+		{VRAM: 48 * G, GPUs: 2, RAM: 64 * G},
+		{VRAM: 192 * G, GPUs: 8, RAM: 64 * G},
+	} {
+		got := run(h)
+		if !reflect.DeepEqual(got.MinSpec, want.MinSpec) {
+			t.Errorf("%d GPUs: minimum hardware %+v, want %+v", h.GPUs, got.MinSpec, want.MinSpec)
+		}
+		if n := len(Ladder); !reflect.DeepEqual(got.Speed[:n], want.Speed[:n]) {
+			t.Errorf("%d GPUs: reference machines %+v, want %+v", h.GPUs, got.Speed[:n], want.Speed[:n])
+		}
+		if ms := MinSpecs(in, Settings{Context: 32768, HW: h}); !reflect.DeepEqual(ms, want.MinSpec) {
+			t.Errorf("%d GPUs: MinSpecs differs", h.GPUs)
+		}
 	}
 }

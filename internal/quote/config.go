@@ -114,5 +114,23 @@ func (s Settings) Save() (string, error) {
 		return "", err
 	}
 	b, _ := json.MarshalIndent(s, "", "  ")
-	return p, os.WriteFile(p, append(b, '\n'), 0o600)
+	// Into a new file (mode 0600: it can hold a proxy password), then in
+	// place of the old one, so that an interrupted save leaves a whole file.
+	dst := p
+	if real, err := filepath.EvalSymlinks(p); err == nil {
+		dst = real // a config kept elsewhere and linked here stays linked
+	}
+	f, err := os.CreateTemp(filepath.Dir(dst), ".config-*.json")
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(f.Name()) // gone once renamed
+	_, err = f.Write(append(b, '\n'))
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return "", err
+	}
+	return p, os.Rename(f.Name(), dst)
 }

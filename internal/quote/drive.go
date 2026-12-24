@@ -99,7 +99,7 @@ func (t *toolbox) Pages() []browse.Page {
 
 func (t *toolbox) say(kind, text string) {
 	if t.emit != nil && text != "" {
-		t.emit(Activity{Kind: kind, Text: strings.Join(strings.Fields(text), " ")})
+		t.emit(Activity{Kind: kind, Text: oneLine(text)})
 	}
 }
 
@@ -240,9 +240,9 @@ var numericHost = regexp.MustCompile(`^(0x[0-9a-f]+|[0-9]+)(\.(0x[0-9a-f]+|[0-9]
 // content must not be talked into opening this machine's or the local
 // network's own services. The check is on the addresses the host resolves
 // to, not on how it is spelled ("127.1", "localhost.", a public name that
-// points at 10.0.0.5). The browser makes the same check on every request,
-// redirects included (helper.py), since a name can resolve differently
-// there or a page can redirect.
+// points at 10.0.0.5). The browser makes the same check on the requests of
+// a page, and on the address it ends up at (helper.py), since a name can
+// resolve differently there or a page can redirect.
 func publicURL(raw string) error {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u.Host == "" || u.Scheme != "http" && u.Scheme != "https" {
@@ -375,13 +375,26 @@ func applyPages(q *Quote, pages []browse.Page, r Request) {
 	}
 }
 
-// urlKey compares page addresses without their tracking parts.
+// urlKey compares page addresses without their tracking parts. The few
+// parameters that identify a product stay: the ones helper.py keeps
+// (KEEP_PARAMS) in the address of a page it read.
 func urlKey(raw string) string {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u.Host == "" {
 		return strings.TrimSpace(raw)
 	}
-	return strings.ToLower(strings.TrimPrefix(u.Host, "www.")) + strings.TrimSuffix(u.Path, "/")
+	keep := url.Values{}
+	for k, v := range u.Query() {
+		switch k = strings.ToLower(k); k {
+		case "skuid", "item", "id", "sku", "pid":
+			keep[k] = v
+		}
+	}
+	key := strings.ToLower(strings.TrimPrefix(u.Host, "www.")) + strings.TrimSuffix(u.Path, "/")
+	if len(keep) > 0 {
+		key += "?" + keep.Encode()
+	}
+	return key
 }
 
 // ---- endpoints: a tool-call loop in plain chat messages ----

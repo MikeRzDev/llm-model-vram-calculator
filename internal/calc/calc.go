@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"math"
 	"path"
+	"regexp"
+	"strconv"
 	"strings"
 
 	"vramcalc/internal/estimate"
@@ -100,6 +102,13 @@ func (s Settings) opts() estimate.Options {
 		o.GPUs = s.HW.GPUs // layers split over several cards need a compute buffer on each
 	}
 	return o
+}
+
+// oneDeviceCompute is the compute buffer on a single device, whatever
+// hardware is configured: what place expects for a machine of one GPU.
+func oneDeviceCompute(a *model.Arch, s Settings) int64 {
+	s.HW = hw.Hardware{}
+	return estimate.Compute(a, s.opts())
 }
 
 func (in Input) extraBytes(e *source.Extra) int64 {
@@ -201,8 +210,9 @@ func Run(in Input, s Settings) Result {
 	res.MaxParGPU, res.MaxParAny = maxParallel(in, s, w)
 	res.MaxParGPUTPS, res.MaxParAnyTPS = speedWith(in, s, w, res.MaxParGPU), speedWith(in, s, w, res.MaxParAny)
 	res.Command = command(in, s, res)
-	res.MinSpec = minSpecs(in, s, w, res.KV, res.Compute)
-	res.Speed = speedLadder(newSpeedInputs(in, s, w, res.KV, res.Compute), res.Plan, s.HW)
+	one := oneDeviceCompute(a, s)
+	res.MinSpec = minSpecs(in, s, w, res.KV, one)
+	res.Speed = speedLadder(newSpeedInputs(in, s, w, res.KV, one), res.Plan, s.HW)
 	if !w.Exact {
 		res.Notes = append(res.Notes, "weights split by group is unknown for this format; all counted as dense")
 	}
@@ -395,6 +405,17 @@ func maxParallel(in Input, s Settings, w *model.Weights) (gpu, any int) {
 	return
 }
 
+var plainArgRe = regexp.MustCompile(`^[\w@%+=:,./-]+$`)
+
+// shellArg quotes s for a POSIX shell when it needs it: file names come from
+// the repo, and the command is meant to be pasted.
+func shellArg(s string) string {
+	if plainArgRe.MatchString(s) {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
 func command(in Input, s Settings, r Result) string {
 	p := r.Plan
 	repo := in.Repo.Ref.Repo
@@ -405,7 +426,7 @@ func command(in Input, s Settings, r Result) string {
 		// slots. -np is always given: without it the server opens four slots
 		// on one shared cache, which enlarges the sliding-window cache and
 		// the compute buffer beyond this estimate.
-		fmt.Fprintf(&b, "llama-server -hf %s:%s -c %d -np %d", repo, in.Variant.Name, s.Context*s.Parallel, s.Parallel)
+		fmt.Fprintf(&b, "llama-server -hf %s -c %d -np %d", shellArg(repo+":"+in.Variant.Name), s.Context*s.Parallel, s.Parallel)
 		if y := yarnFor(in.Arch, s.Context); y != nil {
 			fmt.Fprintf(&b, " --rope-scaling yarn --rope-scale %g --yarn-orig-ctx %d", y.Factor, y.OrigContext)
 		}
@@ -452,10 +473,10 @@ func command(in Input, s Settings, r Result) string {
 			b.WriteString(" --no-mmproj")
 		}
 		if s.LookupAlt != nil {
-			fmt.Fprintf(&b, " --ple %s", s.LookupAlt.Path)
+			fmt.Fprintf(&b, " --ple %s", shellArg(s.LookupAlt.Path))
 		}
 		if s.Draft != nil {
-			fmt.Fprintf(&b, " -md %s", path.Base(s.Draft.Path))
+			fmt.Fprintf(&b, " -md %s", shellArg(path.Base(s.Draft.Path)))
 		}
 		return b.String()
 	default:
@@ -470,7 +491,13 @@ func command(in Input, s Settings, r Result) string {
 		var b strings.Builder
 		fmt.Fprintf(&b, "vllm serve %s --max-model-len %d", repo, s.Context)
 		if y := yarnFor(in.Arch, s.Context); y != nil {
-			fmt.Fprintf(&b, ` --rope-scaling '{"rope_type":"yarn","factor":%g,"original_max_position_embeddings":%d}'`, y.Factor, y.OrigContext)
+			// vLLM dropped --rope-scaling: the settings go into the config's
+			// rope_parameters, which they replace as a whole.
+			theta := ""
+			if t := in.Arch.RopeTheta; t > 0 {
+				theta = `,"rope_theta":` + strconv.FormatFloat(t, 'f', -1, 64)
+			}
+			fmt.Fprintf(&b, ` --hf-overrides '{"rope_parameters":{"rope_type":"yarn","factor":%g,"original_max_position_embeddings":%d%s}}'`, y.Factor, y.OrigContext, theta)
 		}
 		if s.HW.GPUs > 1 {
 			fmt.Fprintf(&b, " --tensor-parallel-size %d", s.HW.GPUs)
@@ -482,8 +509,9 @@ func command(in Input, s Settings, r Result) string {
 			b.WriteString(" --kv-cache-dtype fp8")
 		}
 		if p.Verdict == planner.FitsOffload && p.VRAMCap > 0 {
-			off := (r.Total - p.VRAMCap + (1 << 30) - 1) >> 30
-			if off > 0 {
+			gpus := int64(max(s.HW.GPUs, 1))
+			// what is missing, in whole GiB; the flag is per GPU
+			if off := (r.Total - p.VRAMCap + gpus<<30 - 1) / (gpus << 30); r.Total > p.VRAMCap {
 				fmt.Fprintf(&b, " --cpu-offload-gb %d", off)
 			}
 		}

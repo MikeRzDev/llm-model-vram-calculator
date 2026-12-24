@@ -2,6 +2,7 @@ package hf
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"sync"
 )
@@ -59,6 +60,9 @@ func (r *RangeReader) chunk(idx int64) ([]byte, error) {
 	b, err := r.c.fetchRange(r.ctx, r.url, off, n)
 	if err != nil {
 		return nil, err
+	}
+	if r.size > 0 && int64(len(b)) < n {
+		return nil, fmt.Errorf("%s: got %d of %d bytes at offset %d", r.url, len(b), n, off)
 	}
 
 	r.mu.Lock()

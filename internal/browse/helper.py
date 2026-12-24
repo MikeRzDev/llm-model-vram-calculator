@@ -383,10 +383,12 @@ async def main():
 
 
 # A model chooses the pages in serve mode, and what it reads on the web can
-# try to steer it. So the browser itself refuses every request, whether a
-# page, a redirect or something a page loads, to a host that is or resolves
-# to this machine or a private network: the check is on the address the
-# name resolves to, not on how the name is spelled.
+# try to steer it. So the browser itself refuses requests, for a page or for
+# something a page loads, to a host that is or resolves to this machine or a
+# private network: the check is on the address the name resolves to, not on
+# how the name is spelled. Playwright shows a route only the first address of
+# a chain of redirects, so a redirect is not stopped here: "open" checks where
+# the page ended up and returns nothing of a private one.
 _HOSTS = {}
 
 

@@ -433,7 +433,7 @@ func (m appModel) viewFit(width int) string {
 	for _, h := range p.Hints {
 		b.WriteString(styleDim.Render("   → "+h) + "\n")
 	}
-	if r.MaxCtxGPU > 0 || r.MaxCtxAny > 0 {
+	if r.Arch != nil && r.Arch.Layers > 0 && (r.MaxCtxGPU > 0 || r.MaxCtxAny > 0) {
 		b.WriteString(styleDim.Render(fmt.Sprintf("   max context: %s fully on GPU · %s with offload", ctxOr(r.MaxCtxGPU), ctxOr(r.MaxCtxAny))) + "\n")
 	}
 	if l := report.MaxParallelLine(*r); l != "" {

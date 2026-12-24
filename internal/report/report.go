@@ -178,7 +178,7 @@ func Detail(w io.Writer, r calc.Result) {
 	for _, h := range p.Hints {
 		fmt.Fprintf(w, "   → %s\n", h)
 	}
-	if r.MaxCtxGPU > 0 || r.MaxCtxAny > 0 {
+	if r.Arch != nil && r.Arch.Layers > 0 && (r.MaxCtxGPU > 0 || r.MaxCtxAny > 0) { // no KV cache was counted for an unknown architecture
 		fmt.Fprintf(w, "   Max context: %s fully on GPU, %s with offload\n", ctxOrNone(r.MaxCtxGPU), ctxOrNone(r.MaxCtxAny))
 	}
 	if l := MaxParallelLine(r); l != "" {

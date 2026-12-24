@@ -5,6 +5,7 @@ package hf
 import (
 	"fmt"
 	"net/url"
+	"regexp"
 	"strings"
 )
 
@@ -14,6 +15,9 @@ type Ref struct {
 	Revision string // branch, tag or commit; "main" when unspecified
 	Path     string // optional file or directory inside the repo
 }
+
+// nameRe is what an organization or model name is made of.
+var nameRe = regexp.MustCompile(`^[\w.-]+$`)
 
 // ParseURL accepts:
 //
@@ -29,9 +33,11 @@ func ParseURL(s string) (Ref, error) {
 	}
 	raw := s
 	if !strings.Contains(s, "://") {
-		if strings.HasPrefix(s, "huggingface.co/") || strings.HasPrefix(s, "hf.co/") || strings.HasPrefix(s, "www.huggingface.co/") {
+		first, _, _ := strings.Cut(strings.ToLower(s), "/")
+		switch strings.TrimPrefix(first, "www.") {
+		case "huggingface.co", "hf.co":
 			s = "https://" + s
-		} else {
+		default:
 			s = "https://huggingface.co/" + strings.TrimPrefix(s, "/")
 		}
 	}
@@ -43,7 +49,13 @@ func ParseURL(s string) (Ref, error) {
 	if host != "huggingface.co" && host != "hf.co" {
 		return Ref{}, fmt.Errorf("not a Hugging Face URL: %q", raw)
 	}
-	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	// Split before unescaping: a revision like refs%2Fpr%2F1 is one part.
+	parts := strings.Split(strings.Trim(u.EscapedPath(), "/"), "/")
+	for i, p := range parts {
+		if parts[i], err = url.PathUnescape(p); err != nil {
+			return Ref{}, fmt.Errorf("invalid URL %q: %w", raw, err)
+		}
+	}
 	if len(parts) > 0 && parts[0] == "models" { // huggingface.co/models/org/repo (legacy)
 		parts = parts[1:]
 	}
@@ -53,14 +65,18 @@ func ParseURL(s string) (Ref, error) {
 	if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
 		return Ref{}, fmt.Errorf("URL %q does not name a model repo (expected org/name)", raw)
 	}
+	for _, p := range parts[:2] {
+		if !nameRe.MatchString(p) || strings.Trim(p, ".") == "" {
+			return Ref{}, fmt.Errorf("%q is not a repo name: %q has characters Hugging Face does not allow", raw, p)
+		}
+	}
 	ref := Ref{Repo: parts[0] + "/" + parts[1], Revision: "main"}
 	if len(parts) >= 4 {
 		switch parts[2] {
 		case "tree", "blob", "resolve":
 			ref.Revision = parts[3]
 			if len(parts) > 4 {
-				p, _ := url.PathUnescape(strings.Join(parts[4:], "/"))
-				ref.Path = p
+				ref.Path = strings.Join(parts[4:], "/")
 			}
 		}
 	}

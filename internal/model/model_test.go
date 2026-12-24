@@ -343,3 +343,19 @@ func TestExpertAndLookupNames(t *testing.T) {
 		}
 	}
 }
+
+// A what-if quant is a GGUF run by llama.cpp, which does not load the MTP
+// layers stored in one (load_mtp is false in llama_model_default_params, and
+// llama_model_base::nextn_flags then marks them TENSOR_SKIP).
+func TestRequantizeLeavesMTPUnloaded(t *testing.T) {
+	b := NewBuilder(1)
+	b.Add("model.layers.0.self_attn.q_proj.weight", "BF16", 1000, 2000)
+	b.Add("model.layers.1.self_attn.q_proj.weight", "BF16", 1000, 2000) // the MTP block
+	if b.W.Unloaded != 0 || b.W.Resident() != 4000 {
+		t.Fatalf("as stored: %d unloaded, %d resident", b.W.Unloaded, b.W.Resident())
+	}
+	q := b.W.Requantize(8, 8, 8)
+	if q.Unloaded != 1000 || q.Resident() != 1000 {
+		t.Errorf("requantized: %d unloaded, %d resident, want 1000 and 1000", q.Unloaded, q.Resident())
+	}
+}

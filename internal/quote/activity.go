@@ -50,7 +50,7 @@ func withActivity(ctx context.Context, fn func(Activity)) context.Context {
 }
 
 func emit(ctx context.Context, kind, text string) {
-	text = strings.Join(strings.Fields(text), " ")
+	text = oneLine(text)
 	if fn, ok := ctx.Value(activityKey{}).(func(Activity)); ok && text != "" {
 		fn(Activity{Kind: kind, Text: text})
 	}

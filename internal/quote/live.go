@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -290,19 +291,22 @@ type LiveListing struct {
 
 // notNew reports used, refurbished, renewed or open-box listings.
 func notNew(l browse.Listing) bool {
-	s := strings.ToLower(l.Condition + " " + l.Name)
-	for _, w := range []string{"used", "refurbished", "renewed", "open box", "open-box", "pre-owned", "preowned", "damaged"} {
-		if strings.Contains(s, w) {
-			return true
-		}
-	}
-	return false
+	return notNewCond.MatchString(l.Condition) || notNewName.MatchString(l.Name)
 }
 
+// A condition is a schema.org word ("UsedCondition") or a shop's own; in a
+// name only whole words count ("diffused" fans are new).
+var (
+	notNewCond = regexp.MustCompile(`(?i)` + notNewWords)
+	notNewName = regexp.MustCompile(`(?i)\b` + notNewWords + `\b`)
+)
+
+const notNewWords = `(?:used|refurbished|renewed|open[ -]box|pre-?owned|damaged)`
+
 func truncate(s string, n int) string {
-	s = strings.Join(strings.Fields(s), " ")
+	s = oneLine(s)
 	if len(s) <= n {
 		return s
 	}
-	return s[:n-1] + "…"
+	return cut(s, n-1) + "…"
 }
